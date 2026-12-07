@@ -4,6 +4,7 @@ use axum::http::HeaderMap;
 use clap::{Parser, ValueEnum};
 
 use crate::coordinator::{CommunicationMode, ProRequestControls, RouteOverrideSpec};
+use crate::policy::ReasoningPolicyKind;
 use crate::scanner::MAX_ROUTES;
 use crate::types::{PromptLocale, UpstreamProtocol};
 
@@ -235,6 +236,29 @@ pub fn parse_model_dsl(raw_model: &str) -> (String, ProRequestControls) {
                         controls.locale = Some(loc);
                     }
                 }
+                "policy" => {
+                    if let Some(p) = ReasoningPolicyKind::parse(val) {
+                        controls.policy = Some(p);
+                    }
+                }
+                "max_routes" | "max_n" => {
+                    if let Ok(m) = val.parse::<usize>() {
+                        controls.max_routes = Some(m.clamp(1, MAX_ROUTES));
+                    }
+                }
+                "token_budget" | "tokens" => {
+                    if let Ok(tb) = val.parse::<u64>() {
+                        controls.total_token_budget = Some(tb);
+                    }
+                }
+                "max_cost" | "cost" => {
+                    if let Ok(c) = val.parse::<f64>()
+                        && c.is_finite()
+                        && c >= 0.0
+                    {
+                        controls.max_cost_usd = Some(c);
+                    }
+                }
                 _ => {}
             }
         }
@@ -319,6 +343,33 @@ pub fn merge_request_controls(
         if let Some(v) = get_str("x-pro-locale").and_then(PromptLocale::parse) {
             out.locale = Some(v);
         }
+        if let Some(v) = get_str("x-pro-policy").and_then(ReasoningPolicyKind::parse) {
+            out.policy = Some(v);
+        }
+        if let Some(v) = get_str("x-pro-initial-routes").and_then(|s| s.parse::<usize>().ok()) {
+            out.initial_routes = Some(v.clamp(1, MAX_ROUTES));
+        }
+        if let Some(v) = get_str("x-pro-max-routes").and_then(|s| s.parse::<usize>().ok()) {
+            out.max_routes = Some(v.clamp(1, MAX_ROUTES));
+        }
+        if let Some(v) = get_str("x-pro-initial-depth").and_then(|s| s.parse::<u32>().ok()) {
+            out.initial_depth = Some(v.max(1));
+        }
+        if let Some(v) = get_str("x-pro-token-budget").and_then(|s| s.parse::<u64>().ok()) {
+            out.total_token_budget = Some(v);
+        }
+        if let Some(v) = get_str("x-pro-max-cost-usd").and_then(|s| s.parse::<f64>().ok())
+            && v.is_finite()
+            && v >= 0.0
+        {
+            out.max_cost_usd = Some(v);
+        }
+        if let Some(v) = get_str("x-pro-independent-explore-ms").and_then(|s| s.parse::<f64>().ok())
+            && v.is_finite()
+            && v >= 0.0
+        {
+            out.independent_explore_ms = Some(v);
+        }
     }
 
     if let Some(b) = body {
@@ -384,6 +435,29 @@ pub fn merge_request_controls(
         }
         if b.locale.is_some() {
             out.locale = b.locale;
+        }
+        if b.policy.is_some() {
+            out.policy = b.policy;
+        }
+        if b.initial_routes.is_some() {
+            out.initial_routes = b.initial_routes.map(|n| n.clamp(1, MAX_ROUTES));
+        }
+        if b.max_routes.is_some() {
+            out.max_routes = b.max_routes.map(|n| n.clamp(1, MAX_ROUTES));
+        }
+        if b.initial_depth.is_some() {
+            out.initial_depth = b.initial_depth.map(|s| s.max(1));
+        }
+        if b.total_token_budget.is_some() {
+            out.total_token_budget = b.total_token_budget;
+        }
+        if b.max_cost_usd.is_some() {
+            out.max_cost_usd = b.max_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+        }
+        if b.independent_explore_ms.is_some() {
+            out.independent_explore_ms = b
+                .independent_explore_ms
+                .filter(|ms| ms.is_finite() && *ms >= 0.0);
         }
     }
 
@@ -748,13 +822,13 @@ impl ServerConfig {
             return Err("Request is missing a target model".to_owned());
         };
 
+        let requested_initial_routes = controls.initial_routes.or(controls.parallelism);
         let route_count =
             if let Some(explicit_routes) = controls.routes.as_ref().filter(|r| !r.is_empty()) {
-                controls
-                    .parallelism
+                requested_initial_routes
                     .unwrap_or(explicit_routes.len())
                     .clamp(1, MAX_ROUTES)
-            } else if let Some(n) = controls.parallelism {
+            } else if let Some(n) = requested_initial_routes {
                 n.clamp(1, MAX_ROUTES)
             } else if let Some(pool) = model_pool {
                 pool.len()
@@ -764,7 +838,11 @@ impl ServerConfig {
                 self.default_parallelism.clamp(1, MAX_ROUTES)
             };
 
-        let global_max_steps = controls.max_steps.unwrap_or(self.default_max_steps).max(1);
+        let global_max_steps = controls
+            .initial_depth
+            .or(controls.max_steps)
+            .unwrap_or(self.default_max_steps)
+            .max(1);
         let global_tools_enabled = controls.tools_enabled.unwrap_or(self.default_tools_enabled);
         let global_effort = controls.reasoning_effort.clone().or(req_reasoning_effort);
         let global_budget = controls

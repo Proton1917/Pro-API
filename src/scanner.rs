@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
+
 pub const MAX_ROUTES: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RouteId(pub usize);
 
 impl RouteId {

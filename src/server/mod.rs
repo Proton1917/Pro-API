@@ -71,6 +71,8 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "service": "pro-api",
+        "version": env!("CARGO_PKG_VERSION"),
+        "policies": ["best_of_n", "fixed_peer", "adaptive"],
         "default_parallelism": state.config.default_parallelism,
         "default_max_steps": state.config.default_max_steps,
         "default_tools_enabled": state.config.default_tools_enabled,

@@ -373,4 +373,98 @@ pub fn coordinator_builtin_tools(
     defs
 }
 
+/// High-signal claim-evidence graph tools exposed under `adaptive` reasoning policy.
+/// Route spawning itself remains owned by the scheduler kernel (routes flag `blocking: true` claims).
+pub fn claim_graph_builtin_tools(locale: PromptLocale) -> Vec<ProToolDefinition> {
+    let (
+        propose_desc,
+        stmt_desc,
+        deps_desc,
+        blocking_desc,
+        ev_desc,
+        vref_desc,
+        refute_desc,
+        cid_desc,
+        ce_desc,
+        query_desc,
+        filter_desc,
+    ) = match locale {
+        PromptLocale::Zh => (
+            "向全局命题图登记一条关键命题、引理或子结论（若已有语义相近命题会自动合并并附加证据）。遇到卡点引理时可设 blocking=true 请求调度器增派算力。",
+            "简洁明确的命题或引理陈述",
+            "可选：本命题依赖的前置命题 ID 列表，例如 [\"C1\"]",
+            "可选：若该引理困难且阻塞主线，设为 true 供调度器评估动态加开探索路线",
+            "可选：支持该命题的推导依据或验算摘要",
+            "可选：关联的共享验算记录编号（例如 py#1）以提升证据权重",
+            "使用具体反例或确定性验算结果证伪/质疑指定命题，系统会自动标脏所有依赖它的下游结论并通知相关路线。",
+            "要证伪或质疑的命题 ID，例如 \"C1\"",
+            "具体反例、矛盾推导或验证器报错结果",
+            "查询全局命题与证据图的当前状态，查看已验证、已证伪、依赖失效或阻塞中的命题。",
+            "可选筛选范围",
+        ),
+        PromptLocale::En => (
+            "Register a key claim, lemma, or intermediate conclusion in the global claim graph (near-duplicate statements automatically merge and attach evidence). Set blocking=true on hard lemmas so the scheduler can allocate additional routes.",
+            "Concise, self-contained claim or lemma statement",
+            "Optional list of parent claim IDs this claim depends on, e.g. [\"C1\"]",
+            "Optional: set true if this lemma is hard and blocking so the scheduler may spawn a focused route",
+            "Optional supporting derivation or verification summary",
+            "Optional shared verification artifact ID (e.g. py#1) to elevate evidence weight",
+            "Refute or challenge an existing claim with a concrete counterexample or verifier result; downstream dependent claims are automatically marked stale and affected routes notified.",
+            "Target claim ID to refute or challenge, e.g. \"C1\"",
+            "Concrete counterexample, contradiction, or verifier output",
+            "Inspect the global claim & evidence graph (verified, refuted, stale, and blocking claims).",
+            "Optional status filter",
+        ),
+    };
+
+    vec![
+        ProToolDefinition {
+            name: "propose_claim".to_owned(),
+            description: Some(propose_desc.to_owned()),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "statement": { "type": "string", "description": stmt_desc },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": deps_desc
+                    },
+                    "blocking": { "type": "boolean", "description": blocking_desc },
+                    "evidence": { "type": "string", "description": ev_desc },
+                    "verifier_ref": { "type": "string", "description": vref_desc }
+                },
+                "required": ["statement"]
+            }),
+        },
+        ProToolDefinition {
+            name: "refute_claim".to_owned(),
+            description: Some(refute_desc.to_owned()),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "claim_id": { "type": "string", "description": cid_desc },
+                    "counterexample": { "type": "string", "description": ce_desc },
+                    "verifier_ref": { "type": "string", "description": vref_desc }
+                },
+                "required": ["claim_id", "counterexample"]
+            }),
+        },
+        ProToolDefinition {
+            name: "query_graph".to_owned(),
+            description: Some(query_desc.to_owned()),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "enum": ["all", "active", "blocking", "verified", "refuted", "stale"],
+                        "description": filter_desc
+                    }
+                }
+            }),
+        },
+    ]
+}
+
 pub type SharedToolExecutor = Arc<dyn ToolExecutor>;

@@ -2,8 +2,13 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scanner::{InlineSignal, MessageKind, RouteId};
-use crate::types::PromptLocale;
+use crate::budget::{BudgetLedger, BudgetLimits};
+use crate::graph::{ClaimGraph, EvidenceTier};
+use crate::policy::{
+    ReasoningPolicy, ReasoningPolicyKind, build_policy, select_spawn_template_index,
+};
+use crate::scanner::{InlineSignal, MAX_ROUTES, MessageKind, RouteId};
+use crate::types::{ProUsage, PromptLocale};
 use crate::workspace::{
     BoardEntry, CandidateAnswer, PeerMessage, RoutePhase, ScratchpadEntry, SummaryWindow,
     ToolDedupSlot, Workspace, truncate_chars,
@@ -78,6 +83,20 @@ pub struct ProRequestControls {
     pub summary_timeout_ms: Option<u64>,
     /// Optional language override (`"zh"` | `"en"`) for internal collaboration prompts; defaults to auto-detection from the user question.
     pub locale: Option<PromptLocale>,
+    /// Reasoning strategy: `"fixed_peer"` (default), `"best_of_n"`, or `"adaptive"`.
+    pub policy: Option<ReasoningPolicyKind>,
+    /// Initial number of parallel routes launched at turn start (alias/companion to `parallelism`, 1..=16).
+    pub initial_routes: Option<usize>,
+    /// Maximum dynamic parallel routes allowed under `adaptive` policy (1..=16).
+    pub max_routes: Option<usize>,
+    /// Initial per-route exploration depth (alias/companion to `max_steps`).
+    pub initial_depth: Option<u32>,
+    /// Hard token budget across all exploration routes and summaries.
+    pub total_token_budget: Option<u64>,
+    /// Hard estimated USD spend cap across exploration routes and summaries.
+    pub max_cost_usd: Option<f64>,
+    /// Independent exploration window (ms) before cross-route peer messages are delivered, preserving diversity.
+    pub independent_explore_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,7 +110,9 @@ pub struct CoordinatorRouteSpec {
 pub struct CoordinatorConfig {
     pub user_question: String,
     pub locale: PromptLocale,
+    pub policy: ReasoningPolicyKind,
     pub routes: Vec<CoordinatorRouteSpec>,
+    pub max_routes: usize,
     pub communication_enabled: bool,
     pub consensus_quorum: Option<usize>,
     pub first_summary_ms: f64,
@@ -101,6 +122,9 @@ pub struct CoordinatorConfig {
     pub preempt_min_chars: usize,
     pub min_explore_ms: f64,
     pub max_explore_ms: f64,
+    pub independent_explore_ms: f64,
+    pub total_token_budget: Option<u64>,
+    pub max_cost_usd: Option<f64>,
 }
 
 impl CoordinatorConfig {
@@ -110,7 +134,22 @@ impl CoordinatorConfig {
         controls: &ProRequestControls,
     ) -> Self {
         let count = routes.len().max(1);
-        let default_comm = count > 1;
+        let policy = controls.policy.unwrap_or_else(|| {
+            if controls.max_routes.is_some() {
+                ReasoningPolicyKind::Adaptive
+            } else {
+                ReasoningPolicyKind::FixedPeer
+            }
+        });
+        let max_routes = if policy.allows_dynamic_spawn() {
+            controls
+                .max_routes
+                .unwrap_or_else(|| (count * 2).min(MAX_ROUTES))
+                .clamp(count, MAX_ROUTES)
+        } else {
+            count
+        };
+        let default_comm = policy.allows_communication() && max_routes > 1;
         let default_quorum = (count >= 3).then_some((count * 3).div_ceil(4));
         let locale = controls
             .locale
@@ -118,12 +157,15 @@ impl CoordinatorConfig {
         Self {
             user_question,
             locale,
+            policy,
             routes,
-            communication_enabled: controls.communication_enabled.unwrap_or(default_comm)
-                && count > 1,
+            max_routes,
+            communication_enabled: policy.allows_communication()
+                && controls.communication_enabled.unwrap_or(default_comm)
+                && max_routes > 1,
             consensus_quorum: controls
                 .consensus_quorum
-                .map(|q| q.clamp(2, count))
+                .map(|q| q.clamp(2, max_routes))
                 .or(default_quorum),
             first_summary_ms: controls.first_summary_ms.unwrap_or(6_000.0),
             summary_interval_ms: controls.summary_interval_ms.unwrap_or(14_000.0),
@@ -132,12 +174,20 @@ impl CoordinatorConfig {
             preempt_min_chars: controls.preempt_min_chars.unwrap_or(2_400) as usize,
             min_explore_ms: controls.min_explore_ms.unwrap_or(10_000.0),
             max_explore_ms: controls.max_explore_ms.unwrap_or(240_000.0),
+            independent_explore_ms: controls.independent_explore_ms.unwrap_or(0.0).max(0.0),
+            total_token_budget: controls.total_token_budget,
+            max_cost_usd: controls.max_cost_usd,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorAction {
+    SpawnRoute {
+        route: RouteId,
+        template_index: usize,
+        claim_id: String,
+    },
     StartStep {
         route: RouteId,
         step_index: u32,
@@ -222,31 +272,61 @@ struct ActiveSummary {
     interaction_kind: Option<MessageKind>,
 }
 
+struct DeferredPeerSend {
+    sender: Option<RouteId>,
+    targets: Vec<RouteId>,
+    kind: MessageKind,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct QueryGraphArgs {
+    filter: Option<String>,
+}
+
 pub struct ProCoordinator {
     cfg: CoordinatorConfig,
+    policy: Box<dyn ReasoningPolicy>,
+    ledger: BudgetLedger,
+    initial_template_count: usize,
     ws: Workspace,
     stage: TurnStage,
     started_at_ms: Option<f64>,
     last_progress_summary_at_ms: Option<f64>,
     pending_interactions: VecDeque<PendingInteraction>,
+    deferred_peer_sends: VecDeque<DeferredPeerSend>,
     active_summary: Option<ActiveSummary>,
     next_summary_seq: u32,
 }
 
 impl ProCoordinator {
     pub fn new(cfg: CoordinatorConfig) -> Self {
+        let initial_template_count = cfg.routes.len().max(1);
         let ws_specs = cfg
             .routes
             .iter()
             .map(|r| (r.max_steps, r.model_label.clone()))
             .collect();
+        let policy = build_policy(cfg.policy);
+        let ledger = BudgetLedger::new(
+            BudgetLimits {
+                total_token_budget: cfg.total_token_budget,
+                max_cost_usd: cfg.max_cost_usd,
+                max_explore_ms: cfg.max_explore_ms,
+            },
+            initial_template_count,
+        );
         Self {
             cfg,
+            policy,
+            ledger,
+            initial_template_count,
             ws: Workspace::new(ws_specs),
             stage: TurnStage::Exploring,
             started_at_ms: None,
             last_progress_summary_at_ms: None,
             pending_interactions: VecDeque::new(),
+            deferred_peer_sends: VecDeque::new(),
             active_summary: None,
             next_summary_seq: 1,
         }
@@ -254,6 +334,47 @@ impl ProCoordinator {
 
     pub fn route_count(&self) -> usize {
         self.ws.route_count()
+    }
+
+    pub fn max_routes(&self) -> usize {
+        self.cfg.max_routes
+    }
+
+    pub fn policy_kind(&self) -> ReasoningPolicyKind {
+        self.policy.kind()
+    }
+
+    pub fn claim_graph_enabled(&self) -> bool {
+        self.cfg.policy.enables_claim_graph()
+    }
+
+    pub fn claim_graph(&self) -> &ClaimGraph {
+        &self.ws.claim_graph
+    }
+
+    pub fn budget_ledger(&self) -> &BudgetLedger {
+        &self.ledger
+    }
+
+    pub fn is_active_step(&self, route: RouteId, step_index: u32) -> bool {
+        self.ws
+            .routes
+            .get(route.0)
+            .is_some_and(|r| r.phase == RoutePhase::RunningStep && r.step_index == step_index)
+    }
+
+    pub fn record_usage(
+        &mut self,
+        model: &str,
+        delta: ProUsage,
+        now_ms: f64,
+    ) -> Vec<CoordinatorAction> {
+        self.ledger.record_usage(model, delta);
+        if self.stage == TurnStage::Exploring {
+            self.poll_next_actions(now_ms)
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn route_comm_mode(&self, route: RouteId) -> CommunicationMode {
@@ -310,7 +431,7 @@ impl ProCoordinator {
         };
         let target_choices = format!("{}|all", labels.join("|"));
 
-        match (locale, mode, self.cfg.communication_enabled) {
+        let base = match (locale, mode, self.cfg.communication_enabled) {
             (PromptLocale::Zh, CommunicationMode::Inline, false) => format!(
                 "共 {total} 条独立推理路线正并行求解同一问题。请深入推导并在确认结论后调用 `submit_candidate` 提交最终候选答案与关键依据。"
             ),
@@ -365,6 +486,20 @@ impl ProCoordinator {
                 self.candidate_instruction(mode).to_owned(),
             ]
             .join("\n"),
+        };
+
+        if self.claim_graph_enabled() && mode != CommunicationMode::Draft {
+            let graph_note = match locale {
+                PromptLocale::Zh => {
+                    "\n全局命题图协作：仅在得出关键引理、阻塞子问题或确定反例时调用 `propose_claim`（遇到卡点引理可标 `blocking: true` 供调度器动态增派算力）、`refute_claim`（推翻命题并自动级联标脏下游结论）或 `query_graph`。勿为琐碎步骤过度调用。"
+                }
+                PromptLocale::En => {
+                    "\nGlobal Claim Graph: use `propose_claim` (set `blocking: true` on hard blocking lemmas so the scheduler may allocate extra routes), `refute_claim` (refutes a claim and invalidates dependent downstream claims), or `query_graph` only for key lemmas, verified counterexamples, or blocking bottlenecks."
+                }
+            };
+            format!("{base}{graph_note}")
+        } else {
+            base
         }
     }
 
@@ -426,6 +561,224 @@ impl ProCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_claim_tool(
+        &mut self,
+        sender: RouteId,
+        step_index: u32,
+        statement: &str,
+        depends_on: Vec<String>,
+        blocking: bool,
+        evidence: Option<String>,
+        verifier_ref: Option<String>,
+        now_ms: f64,
+    ) -> PeerSendResult {
+        let locale = self.cfg.locale;
+        if self.stage != TurnStage::Exploring || !self.is_active_step(sender, step_index) {
+            return PeerSendResult {
+                output: match locale {
+                    PromptLocale::Zh => "当前路线已结束命题登记。".to_owned(),
+                    PromptLocale::En => {
+                        "This route is no longer accepting claim proposals.".to_owned()
+                    }
+                },
+                actions: Vec::new(),
+            };
+        }
+        if statement.trim().is_empty() {
+            return PeerSendResult {
+                output: match locale {
+                    PromptLocale::Zh => "命题内容不能为空。".to_owned(),
+                    PromptLocale::En => "Claim statement must not be empty.".to_owned(),
+                },
+                actions: Vec::new(),
+            };
+        }
+
+        let evidence_tier = verifier_ref
+            .as_deref()
+            .and_then(|vref| self.lookup_verifier_tier(vref))
+            .unwrap_or(EvidenceTier::ModelSelf);
+
+        let outcome = self.ws.claim_graph.propose_claim(
+            sender,
+            statement,
+            depends_on,
+            blocking,
+            evidence,
+            evidence_tier,
+            verifier_ref,
+        );
+
+        let milestone = match locale {
+            PromptLocale::Zh => format!(
+                "登记命题 {}：{}",
+                outcome.claim_id,
+                truncate_chars(statement.trim(), 160)
+            ),
+            PromptLocale::En => format!(
+                "Proposed claim {}: {}",
+                outcome.claim_id,
+                truncate_chars(statement.trim(), 160)
+            ),
+        };
+        self.ws.summary_window.milestones.push(milestone);
+
+        let mut actions = Vec::new();
+        let started_at = *self.started_at_ms.get_or_insert(now_ms);
+        if outcome.is_blocking {
+            self.try_schedule_dynamic_spawns(now_ms, started_at, &mut actions);
+        }
+        actions.extend(self.poll_next_actions(now_ms));
+
+        let output = match (locale, outcome.deduplicated, outcome.is_blocking) {
+            (PromptLocale::Zh, true, _) => {
+                format!("已合并至相近命题 {} 并附加证据。", outcome.claim_id)
+            }
+            (PromptLocale::Zh, false, true) => format!(
+                "已登记阻塞命题 {}，调度器已评估是否增派定向路线。",
+                outcome.claim_id
+            ),
+            (PromptLocale::Zh, false, false) => format!("已登记命题 {}。", outcome.claim_id),
+            (PromptLocale::En, true, _) => format!(
+                "Merged into existing claim {} and attached evidence.",
+                outcome.claim_id
+            ),
+            (PromptLocale::En, false, true) => format!(
+                "Registered blocking claim {}; scheduler evaluated dynamic route allocation.",
+                outcome.claim_id
+            ),
+            (PromptLocale::En, false, false) => format!("Registered claim {}.", outcome.claim_id),
+        };
+        PeerSendResult { output, actions }
+    }
+
+    pub fn refute_claim_tool(
+        &mut self,
+        sender: RouteId,
+        step_index: u32,
+        claim_id: &str,
+        counterexample: &str,
+        verifier_ref: Option<String>,
+        now_ms: f64,
+    ) -> PeerSendResult {
+        let locale = self.cfg.locale;
+        if self.stage != TurnStage::Exploring || !self.is_active_step(sender, step_index) {
+            return PeerSendResult {
+                output: match locale {
+                    PromptLocale::Zh => "当前路线已结束命题证伪。".to_owned(),
+                    PromptLocale::En => {
+                        "This route is no longer accepting claim refutations.".to_owned()
+                    }
+                },
+                actions: Vec::new(),
+            };
+        }
+        if counterexample.trim().is_empty() {
+            return PeerSendResult {
+                output: match locale {
+                    PromptLocale::Zh => "请提供具体的反例或矛盾依据。".to_owned(),
+                    PromptLocale::En => {
+                        "Please provide a concrete counterexample or contradiction.".to_owned()
+                    }
+                },
+                actions: Vec::new(),
+            };
+        }
+
+        let tier = verifier_ref
+            .as_deref()
+            .and_then(|vref| self.lookup_verifier_tier(vref))
+            .unwrap_or(EvidenceTier::PeerReview);
+
+        let Some(outcome) =
+            self.ws
+                .claim_graph
+                .refute_claim(claim_id, sender, counterexample, tier, verifier_ref)
+        else {
+            return PeerSendResult {
+                output: match locale {
+                    PromptLocale::Zh => format!("未找到命题 {claim_id}。"),
+                    PromptLocale::En => format!("Claim {claim_id} not found."),
+                },
+                actions: Vec::new(),
+            };
+        };
+
+        let mut actions = Vec::new();
+        let total = self.route_count();
+        let stale_clause = if outcome.invalidated_claims.is_empty() {
+            String::new()
+        } else {
+            match locale {
+                PromptLocale::Zh => format!(
+                    "；依赖它的下游命题 [{}] 已自动标脏",
+                    outcome.invalidated_claims.join(", ")
+                ),
+                PromptLocale::En => format!(
+                    "; dependent downstream claims [{}] marked stale",
+                    outcome.invalidated_claims.join(", ")
+                ),
+            }
+        };
+
+        let notice_body = match locale {
+            PromptLocale::Zh => format!(
+                "命题 {} 已被证伪（{}）：{}{}",
+                outcome.claim_id,
+                tier.label(locale),
+                truncate_chars(counterexample.trim(), 240),
+                stale_clause
+            ),
+            PromptLocale::En => format!(
+                "Claim {} was refuted ({}): {}{}",
+                outcome.claim_id,
+                tier.label(locale),
+                truncate_chars(counterexample.trim(), 240),
+                stale_clause
+            ),
+        };
+
+        if self.cfg.communication_enabled && !outcome.affected_routes.is_empty() {
+            self.record_peer_send(
+                sender,
+                &outcome.affected_routes,
+                MessageKind::Counterexample,
+                notice_body.clone(),
+                now_ms,
+                &mut actions,
+            );
+        } else {
+            self.ws.interaction_log.push(format!(
+                "{} refuted {}: {}",
+                sender.label(total),
+                outcome.claim_id,
+                truncate_chars(counterexample.trim(), 240)
+            ));
+            self.pending_interactions.push_back(PendingInteraction {
+                kind: MessageKind::Counterexample,
+                body: notice_body,
+                observed_at_ms: now_ms,
+            });
+        }
+
+        let started_at = *self.started_at_ms.get_or_insert(now_ms);
+        self.try_schedule_dynamic_spawns(now_ms, started_at, &mut actions);
+        actions.extend(self.poll_next_actions(now_ms));
+
+        let output = match locale {
+            PromptLocale::Zh => format!(
+                "已更新命题 {} 为证伪状态{}。",
+                outcome.claim_id, stale_clause
+            ),
+            PromptLocale::En => format!(
+                "Recorded refutation for claim {}{}.",
+                outcome.claim_id, stale_clause
+            ),
+        };
+        PeerSendResult { output, actions }
+    }
+
     pub fn cancel(&mut self) {
         self.stage = TurnStage::Cancelled;
         for route in &mut self.ws.routes {
@@ -436,6 +789,7 @@ impl ProCoordinator {
         }
         self.ws.summary_window.clear();
         self.pending_interactions.clear();
+        self.deferred_peer_sends.clear();
         self.active_summary = None;
     }
 
@@ -451,10 +805,13 @@ impl ProCoordinator {
         let mut actions = Vec::new();
 
         if self.stage == TurnStage::Exploring {
-            if now_ms - started_at >= self.cfg.max_explore_ms {
-                self.abort_running_routes(&mut actions, "explore_budget_reached");
+            let elapsed = now_ms - started_at;
+            if let Some(reason) = self.ledger.exhaustion_reason(elapsed) {
+                self.abort_running_routes(&mut actions, reason);
                 self.stage = TurnStage::AwaitingSynthesis;
             } else {
+                self.flush_deferred_peer_sends_if_ready(now_ms, started_at, &mut actions);
+                self.try_schedule_dynamic_spawns(now_ms, started_at, &mut actions);
                 self.launch_ready_routes(now_ms, &mut actions);
                 self.break_mutual_wait_if_needed(now_ms, &mut actions);
                 if self.should_stop_exploring(now_ms, started_at) {
@@ -573,6 +930,20 @@ impl ProCoordinator {
         if route_idx.0 >= total {
             return ToolResolution::Immediate {
                 output: "Unknown route".to_owned(),
+                candidate_accepted: false,
+            };
+        }
+
+        if tool_name == "query_graph" {
+            let filter = serde_json::from_str::<QueryGraphArgs>(canonical_args)
+                .ok()
+                .and_then(|a| a.filter);
+            let summary = self
+                .ws
+                .claim_graph
+                .format_summary(total, locale, filter.as_deref());
+            return ToolResolution::Immediate {
+                output: summary,
                 candidate_accepted: false,
             };
         }
@@ -752,6 +1123,7 @@ impl ProCoordinator {
             tool_name: tool_name.to_owned(),
             args_preview: truncate_chars(args_preview, 100),
             output: raw_output.to_owned(),
+            evidence_tier: EvidenceTier::from_tool_name(tool_name),
         });
         self.ws.summary_window.tool_events.push(format!(
             "[{} · {}] {}",
@@ -1035,6 +1407,81 @@ impl ProCoordinator {
         }
     }
 
+    fn lookup_verifier_tier(&self, verifier_ref: &str) -> Option<EvidenceTier> {
+        let trimmed = verifier_ref.trim();
+        self.ws
+            .scratchpad
+            .iter()
+            .find(|entry| entry.short_id.eq_ignore_ascii_case(trimmed))
+            .map(|entry| entry.evidence_tier)
+    }
+
+    fn in_independent_phase(&self, now_ms: f64, started_at: f64) -> bool {
+        self.cfg.independent_explore_ms > 0.0
+            && (now_ms - started_at) < self.cfg.independent_explore_ms
+    }
+
+    fn flush_deferred_peer_sends_if_ready(
+        &mut self,
+        now_ms: f64,
+        started_at: f64,
+        actions: &mut Vec<CoordinatorAction>,
+    ) {
+        if self.in_independent_phase(now_ms, started_at) {
+            return;
+        }
+        while let Some(msg) = self.deferred_peer_sends.pop_front() {
+            for target in msg.targets {
+                self.deliver_peer_message(
+                    msg.sender,
+                    target,
+                    msg.kind,
+                    msg.body.clone(),
+                    now_ms,
+                    actions,
+                );
+            }
+        }
+    }
+
+    fn try_schedule_dynamic_spawns(
+        &mut self,
+        now_ms: f64,
+        started_at: f64,
+        actions: &mut Vec<CoordinatorAction>,
+    ) {
+        let elapsed = now_ms - started_at;
+        while let Some(req) = self.policy.plan_dynamic_spawn(
+            &self.ws.claim_graph,
+            &self.ledger,
+            self.route_count(),
+            self.cfg.max_routes,
+            elapsed,
+            self.cfg.locale,
+        ) {
+            let next_id = RouteId(self.route_count());
+            let template_index = select_spawn_template_index(next_id, self.initial_template_count);
+            let template_spec = self.cfg.routes[template_index].clone();
+            let max_steps = req.max_steps.unwrap_or(template_spec.max_steps).max(1);
+            let mut new_spec = template_spec;
+            new_spec.max_steps = max_steps;
+            let model_label = new_spec.model_label.clone();
+
+            self.cfg.routes.push(new_spec);
+            let spawned_id =
+                self.ws
+                    .add_dynamic_route(max_steps, model_label, Some(req.focus_prompt));
+            self.ws.claim_graph.mark_spawned_for_claim(&req.claim_id);
+            self.ledger.record_route_spawned();
+
+            actions.push(CoordinatorAction::SpawnRoute {
+                route: spawned_id,
+                template_index,
+                claim_id: req.claim_id,
+            });
+        }
+    }
+
     fn record_peer_send(
         &mut self,
         sender: RouteId,
@@ -1045,11 +1492,31 @@ impl ProCoordinator {
         actions: &mut Vec<CoordinatorAction>,
     ) {
         let total = self.route_count();
+        let started_at = *self.started_at_ms.get_or_insert(now_ms);
+        let defer = self.in_independent_phase(now_ms, started_at);
+
         for &target in targets {
             if !self.ws.routes[sender.0].sent_targets.contains(&target) {
                 self.ws.routes[sender.0].sent_targets.push(target);
             }
-            self.deliver_peer_message(Some(sender), target, kind, body.clone(), now_ms, actions);
+            if !defer {
+                self.deliver_peer_message(
+                    Some(sender),
+                    target,
+                    kind,
+                    body.clone(),
+                    now_ms,
+                    actions,
+                );
+            }
+        }
+        if defer && !targets.is_empty() {
+            self.deferred_peer_sends.push_back(DeferredPeerSend {
+                sender: Some(sender),
+                targets: targets.to_vec(),
+                kind,
+                body: body.clone(),
+            });
         }
         let body = truncate_chars(&body, 280);
         let recipients = targets
@@ -1194,10 +1661,11 @@ impl ProCoordinator {
                 RoutePhase::PendingStart => {
                     route.phase = RoutePhase::RunningStep;
                     route.step_started_at_ms = now_ms;
+                    let continuation_prompt = route.pending_continuation_note.take();
                     actions.push(CoordinatorAction::StartStep {
                         route: idx,
                         step_index: 0,
-                        continuation_prompt: None,
+                        continuation_prompt,
                     });
                 }
                 RoutePhase::ReadyToContinue => {
@@ -1536,6 +2004,14 @@ impl ProCoordinator {
             }
         }
 
+        if !self.ws.claim_graph.is_empty() {
+            let graph_summary = self.ws.claim_graph.format_summary(total, locale, None);
+            parts.push(match locale {
+                PromptLocale::Zh => format!("【全局命题与证据依赖图】\n{graph_summary}"),
+                PromptLocale::En => format!("[Global Claim & Evidence Graph]\n{graph_summary}"),
+            });
+        }
+
         if !self.ws.interaction_log.is_empty() {
             parts.push(match locale {
                 PromptLocale::Zh => format!(
@@ -1556,8 +2032,9 @@ impl ProCoordinator {
                 .iter()
                 .map(|s| {
                     format!(
-                        "[{} · {}({})] {}",
+                        "[{} · {} · {}({})] {}",
                         s.short_id,
+                        s.evidence_tier.label(locale),
                         s.tool_name,
                         s.args_preview,
                         truncate_chars(&s.output, 600)
@@ -1565,14 +2042,17 @@ impl ProCoordinator {
                 })
                 .collect();
             parts.push(match locale {
-                PromptLocale::Zh => format!("【后台验算记录】\n{}", items.join("\n")),
-                PromptLocale::En => format!("[Verification Tool Results]\n{}", items.join("\n")),
+                PromptLocale::Zh => format!("【后台验算记录（高权重证据）】\n{}", items.join("\n")),
+                PromptLocale::En => format!(
+                    "[Verification Tool Results (High-Weight Evidence)]\n{}",
+                    items.join("\n")
+                ),
             });
         }
 
         parts.push(match locale {
-            PromptLocale::Zh => "请仔细甄别上述各分支结论与反例核查记录（若某分支给出了经核实成立的反例或隐含边界条件，优先采纳经严格验证的事实，切勿简单按票数盲从漏判边界的分支），直接向用户输出最终回答。".to_owned(),
-            PromptLocale::En => "Carefully evaluate the branch conclusions and verification records above (if any branch produced a verified counterexample or uncovered a hidden boundary condition, prioritize rigorously verified facts over a simple majority vote that missed edge cases), and output the final answer directly to the user.".to_owned(),
+            PromptLocale::Zh => "请仔细甄别上述各分支结论、全局命题图（已验证/已证伪/依赖失效状态）与高权重验算记录（确定性验证器或经核实的反例优先于未经验证的多数票），直接向用户输出最终回答。".to_owned(),
+            PromptLocale::En => "Carefully evaluate the branch conclusions, global claim graph (verified/refuted/stale statuses), and high-weight verification records above (prioritize deterministic verifiers and verified counterexamples over unverified majority votes), and output the final answer directly to the user.".to_owned(),
         });
         parts.join("\n\n")
     }

@@ -6,15 +6,15 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::ResolvedTurnPlan;
+use crate::config::{ResolvedRouteExecution, ResolvedTurnPlan};
 use crate::coordinator::{
     CommunicationMode, CoordinatorAction, CoordinatorConfig, CoordinatorRouteSpec, ProCoordinator,
     ToolResolution,
 };
 use crate::scanner::RouteId;
 use crate::tools::{
-    SharedToolExecutor, SingleflightTools, canonicalize_json_str, coordinator_builtin_tools,
-    summarize_tool_args,
+    SharedToolExecutor, SingleflightTools, canonicalize_json_str, claim_graph_builtin_tools,
+    coordinator_builtin_tools, summarize_tool_args,
 };
 use crate::types::{
     ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role, StopReason,
@@ -50,9 +50,18 @@ fn extract_trailing_user_question(messages: &[ProMessage]) -> String {
     String::new()
 }
 
+enum RuntimeEvent {
+    Actions(Vec<CoordinatorAction>),
+    StepFinished {
+        route: RouteId,
+        step_index: u32,
+        updated_history: Vec<ProMessage>,
+        outcome: Result<String, String>,
+    },
+}
+
 struct TurnSharedState {
     coordinator: Mutex<ProCoordinator>,
-    route_histories: Mutex<Vec<Vec<ProMessage>>>,
     step_cancels: Mutex<HashMap<(RouteId, u32), CancellationToken>>,
     summary_cancels: Mutex<HashMap<u32, CancellationToken>>,
     synthesis_cancel: Mutex<Option<CancellationToken>>,
@@ -71,7 +80,13 @@ impl TurnSharedState {
         self.clock_origin.elapsed().as_secs_f64() * 1000.0
     }
 
-    async fn add_usage(&self, delta: ProUsage, event_tx: &mpsc::UnboundedSender<ProStreamEvent>) {
+    async fn add_usage(
+        &self,
+        model: &str,
+        delta: ProUsage,
+        event_tx: &mpsc::UnboundedSender<ProStreamEvent>,
+        runtime_tx: &mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
         if delta == ProUsage::default() {
             return;
         }
@@ -81,6 +96,17 @@ impl TurnSharedState {
             *u
         };
         let _ = event_tx.send(ProStreamEvent::Usage(merged));
+        let budget_actions = {
+            let mut coord = self.coordinator.lock().await;
+            if coord.is_cancelled() {
+                Vec::new()
+            } else {
+                coord.record_usage(model, delta, self.now_ms())
+            }
+        };
+        if !budget_actions.is_empty() {
+            let _ = runtime_tx.send(RuntimeEvent::Actions(budget_actions));
+        }
     }
 
     async fn abort_all_children(&self) {
@@ -120,9 +146,14 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
         let coord_cfg =
             CoordinatorConfig::from_controls(user_question, coord_routes, &input.plan.controls);
 
+        // Single-state-owner vectors: mutated exclusively inside this event loop so preempted/stale
+        // worker steps can never overwrite newer route histories.
+        let mut route_execs: Vec<ResolvedRouteExecution> = input.plan.routes.clone();
+        let mut route_histories: Vec<Vec<ProMessage>> =
+            vec![input.initial_messages.clone(); route_count];
+
         let shared = Arc::new(TurnSharedState {
             coordinator: Mutex::new(ProCoordinator::new(coord_cfg)),
-            route_histories: Mutex::new(vec![input.initial_messages.clone(); route_count]),
             step_cancels: Mutex::new(HashMap::new()),
             summary_cancels: Mutex::new(HashMap::new()),
             synthesis_cancel: Mutex::new(None),
@@ -136,13 +167,13 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
             clock_origin: Instant::now(),
         });
 
-        let (action_tx, mut action_rx) = mpsc::unbounded_channel::<Vec<CoordinatorAction>>();
+        let (runtime_tx, mut runtime_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
         let initial_actions = {
             let mut coord = shared.coordinator.lock().await;
             coord.poll_next_actions(shared.now_ms())
         };
         if !initial_actions.is_empty() {
-            let _ = action_tx.send(initial_actions);
+            let _ = runtime_tx.send(RuntimeEvent::Actions(initial_actions));
         }
 
         let mut tasks = JoinSet::new();
@@ -163,15 +194,65 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
                     shared.abort_all_children().await;
                     break;
                 }
-                Some(actions) = action_rx.recv() => {
-                    dispatch_actions(
-                        actions,
-                        &shared,
-                        &input,
-                        &event_tx,
-                        &action_tx,
-                        &mut tasks,
-                    ).await;
+                Some(ev) = runtime_rx.recv() => {
+                    match ev {
+                        RuntimeEvent::Actions(actions) => {
+                            dispatch_actions(
+                                actions,
+                                &shared,
+                                &input,
+                                &mut route_execs,
+                                &mut route_histories,
+                                &event_tx,
+                                &runtime_tx,
+                                &mut tasks,
+                            ).await;
+                        }
+                        RuntimeEvent::StepFinished {
+                            route,
+                            step_index,
+                            updated_history,
+                            outcome,
+                        } => {
+                            let next_actions = {
+                                let mut coord = shared.coordinator.lock().await;
+                                if coord.is_cancelled() || !coord.is_active_step(route, step_index) {
+                                    // Stale or preempted step: discard its history cleanly!
+                                    Vec::new()
+                                } else {
+                                    if let Some(slot) = route_histories.get_mut(route.0) {
+                                        *slot = updated_history;
+                                    }
+                                    match outcome {
+                                        Ok(collected_text) => coord.complete_route_step(
+                                            route,
+                                            step_index,
+                                            &collected_text,
+                                            shared.now_ms(),
+                                        ),
+                                        Err(err) => coord.fail_route_step(
+                                            route,
+                                            step_index,
+                                            err,
+                                            shared.now_ms(),
+                                        ),
+                                    }
+                                }
+                            };
+                            if !next_actions.is_empty() {
+                                dispatch_actions(
+                                    next_actions,
+                                    &shared,
+                                    &input,
+                                    &mut route_execs,
+                                    &mut route_histories,
+                                    &event_tx,
+                                    &runtime_tx,
+                                    &mut tasks,
+                                ).await;
+                            }
+                        }
+                    }
                 }
                 _ = tick.tick() => {
                     let actions = {
@@ -187,14 +268,16 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
                             actions,
                             &shared,
                             &input,
+                            &mut route_execs,
+                            &mut route_histories,
                             &event_tx,
-                            &action_tx,
+                            &runtime_tx,
                             &mut tasks,
                         ).await;
                     }
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {
-                    // Drain any follow-up actions on next loop iteration.
+                    // Drain any follow-up events on next loop iteration.
                 }
                 _ = shared.wake.notified() => {}
             }
@@ -225,12 +308,15 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
     event_rx
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_actions(
     actions: Vec<CoordinatorAction>,
     shared: &Arc<TurnSharedState>,
     input: &ProTurnInput,
+    route_execs: &mut Vec<ResolvedRouteExecution>,
+    route_histories: &mut Vec<Vec<ProMessage>>,
     event_tx: &mpsc::UnboundedSender<ProStreamEvent>,
-    action_tx: &mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     tasks: &mut JoinSet<()>,
 ) {
     for action in actions {
@@ -238,6 +324,24 @@ async fn dispatch_actions(
             return;
         }
         match action {
+            CoordinatorAction::SpawnRoute {
+                route,
+                template_index,
+                ..
+            } => {
+                let template = route_execs
+                    .get(template_index)
+                    .or_else(|| route_execs.first())
+                    .cloned();
+                if let Some(exec) = template {
+                    while route_execs.len() <= route.0 {
+                        route_execs.push(exec.clone());
+                    }
+                }
+                while route_histories.len() <= route.0 {
+                    route_histories.push(input.initial_messages.clone());
+                }
+            }
             CoordinatorAction::AbortStep {
                 route, step_index, ..
             } => {
@@ -255,6 +359,14 @@ async fn dispatch_actions(
                 step_index,
                 continuation_prompt,
             } => {
+                let Some(route_exec) = route_execs.get(route.0).cloned() else {
+                    continue;
+                };
+                let history_snapshot = route_histories
+                    .get(route.0)
+                    .cloned()
+                    .unwrap_or_else(|| input.initial_messages.clone());
+
                 let step_cancel = input.cancel.child_token();
                 shared
                     .step_cancels
@@ -262,27 +374,27 @@ async fn dispatch_actions(
                     .await
                     .insert((route, step_index), step_cancel.clone());
                 let shared_c = Arc::clone(shared);
-                let plan = input.plan.clone();
                 let outer_sys = input.system.clone();
                 let upstream = Arc::clone(&input.upstream);
                 let tool_exec = Arc::clone(&input.tool_executor);
                 let outer_cancel = input.cancel.clone();
                 let ev_tx = event_tx.clone();
-                let act_tx = action_tx.clone();
+                let rt_tx = runtime_tx.clone();
                 tasks.spawn(async move {
                     run_route_step(
                         route,
                         step_index,
+                        route_exec,
+                        history_snapshot,
                         continuation_prompt,
                         step_cancel,
                         outer_cancel,
                         shared_c,
-                        plan,
                         outer_sys,
                         upstream,
                         tool_exec,
                         ev_tx,
-                        act_tx,
+                        rt_tx,
                     )
                     .await;
                 });
@@ -306,7 +418,7 @@ async fn dispatch_actions(
                     .unwrap_or(DEFAULT_SUMMARY_TIMEOUT_MS);
                 let upstream = Arc::clone(&input.upstream);
                 let ev_tx = event_tx.clone();
-                let act_tx = action_tx.clone();
+                let rt_tx = runtime_tx.clone();
                 tasks.spawn(async move {
                     run_summary_step(
                         summary_seq,
@@ -317,7 +429,7 @@ async fn dispatch_actions(
                         sum_endpoint,
                         upstream,
                         ev_tx,
-                        act_tx,
+                        rt_tx,
                     )
                     .await;
                 });
@@ -331,7 +443,7 @@ async fn dispatch_actions(
                 let initial_msgs = input.initial_messages.clone();
                 let upstream = Arc::clone(&input.upstream);
                 let ev_tx = event_tx.clone();
-                let act_tx = action_tx.clone();
+                let rt_tx = runtime_tx.clone();
                 tasks.spawn(async move {
                     run_synthesis_step(
                         prompt,
@@ -342,7 +454,7 @@ async fn dispatch_actions(
                         initial_msgs,
                         upstream,
                         ev_tx,
-                        act_tx,
+                        rt_tx,
                     )
                     .await;
                 });
@@ -364,28 +476,28 @@ async fn dispatch_actions(
 async fn run_route_step(
     route: RouteId,
     step_index: u32,
+    route_exec: ResolvedRouteExecution,
+    mut history: Vec<ProMessage>,
     continuation_prompt: Option<String>,
     step_cancel: CancellationToken,
     outer_cancel: CancellationToken,
     shared: Arc<TurnSharedState>,
-    plan: ResolvedTurnPlan,
     outer_system: Option<String>,
     upstream: Arc<dyn UpstreamClient>,
     tool_executor: SharedToolExecutor,
     event_tx: mpsc::UnboundedSender<ProStreamEvent>,
-    action_tx: mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
-    let route_exec = &plan.routes[route.0];
-    let mut history = shared.route_histories.lock().await[route.0].clone();
     if let Some(note) = continuation_prompt {
         history.push(ProMessage::user_text(note));
     }
 
-    let (route_system_suffix, comm_enabled, total_routes, locale) = {
+    let (route_system_suffix, comm_enabled, claim_graph_enabled, total_routes, locale) = {
         let coord = shared.coordinator.lock().await;
         (
             coord.system_prompt_for_route(route),
             coord.communication_enabled(),
+            coord.claim_graph_enabled(),
             coord.route_count(),
             coord.locale(),
         )
@@ -414,6 +526,9 @@ async fn run_route_step(
             route_exec.communication_mode == CommunicationMode::Tools,
             locale,
         ));
+        if claim_graph_enabled {
+            list.extend(claim_graph_builtin_tools(locale));
+        }
         list
     };
 
@@ -483,18 +598,18 @@ async fn run_route_step(
                         _ => {}
                     }
                     if reasoning_buf.len() >= REASONING_BATCH_CHARS {
-                        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &action_tx).await;
+                        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &runtime_tx).await;
                     }
                 }
                 _ = flush_tick.tick() => {
                     if !reasoning_buf.is_empty() {
-                        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &action_tx).await;
+                        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &runtime_tx).await;
                     }
                 }
             }
         };
 
-        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &action_tx).await;
+        flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &runtime_tx).await;
 
         let completion = match step_res {
             Ok(Ok(comp)) => comp,
@@ -508,7 +623,14 @@ async fn run_route_step(
             }
         };
 
-        shared.add_usage(completion.usage, &event_tx).await;
+        shared
+            .add_usage(
+                &route_exec.endpoint.wire_model,
+                completion.usage,
+                &event_tx,
+                &runtime_tx,
+            )
+            .await;
         history.push(completion.assistant_message);
 
         if completion.tool_calls.is_empty() {
@@ -524,7 +646,7 @@ async fn run_route_step(
             &outer_cancel,
             &shared,
             &tool_executor,
-            &action_tx,
+            &runtime_tx,
         )
         .await;
 
@@ -543,7 +665,6 @@ async fn run_route_step(
         .lock()
         .await
         .remove(&(route, step_index));
-    shared.route_histories.lock().await[route.0] = history;
 
     if step_cancel.is_cancelled()
         || outer_cancel.is_cancelled()
@@ -552,17 +673,16 @@ async fn run_route_step(
         return;
     }
 
-    let next_actions = if let Some(err) = step_error {
-        let mut coord = shared.coordinator.lock().await;
-        coord.fail_route_step(route, step_index, err, shared.now_ms())
-    } else {
-        let mut coord = shared.coordinator.lock().await;
-        coord.complete_route_step(route, step_index, &collected_text, shared.now_ms())
+    let outcome = match step_error {
+        Some(err) => Err(err),
+        None => Ok(collected_text),
     };
-
-    if !next_actions.is_empty() {
-        let _ = action_tx.send(next_actions);
-    }
+    let _ = runtime_tx.send(RuntimeEvent::StepFinished {
+        route,
+        step_index,
+        updated_history: history,
+        outcome,
+    });
 }
 
 async fn flush_reasoning_buffer(
@@ -570,7 +690,7 @@ async fn flush_reasoning_buffer(
     step_index: u32,
     buf: &mut String,
     shared: &Arc<TurnSharedState>,
-    action_tx: &mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if buf.is_empty() {
         return;
@@ -581,7 +701,7 @@ async fn flush_reasoning_buffer(
         coord.push_reasoning_batch(route, step_index, &chunk, shared.now_ms())
     };
     if !actions.is_empty() {
-        let _ = action_tx.send(actions);
+        let _ = runtime_tx.send(RuntimeEvent::Actions(actions));
     }
 }
 
@@ -595,7 +715,7 @@ async fn execute_route_tool_calls(
     outer_cancel: &CancellationToken,
     shared: &Arc<TurnSharedState>,
     tool_executor: &SharedToolExecutor,
-    action_tx: &mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) -> (Vec<ContentBlock>, bool) {
     let mut results = Vec::with_capacity(calls.len());
     let mut candidate_accepted = false;
@@ -640,7 +760,93 @@ async fn execute_route_tool_calls(
                 coord.send_peer_message(route, step_index, to, kind, body, shared.now_ms())
             };
             if !res.actions.is_empty() {
-                let _ = action_tx.send(res.actions);
+                let _ = runtime_tx.send(RuntimeEvent::Actions(res.actions));
+            }
+            results.push(ContentBlock::ToolResult {
+                tool_call_id: call.id.clone(),
+                content: res.output,
+                is_error: false,
+            });
+            continue;
+        }
+
+        if call.name == "propose_claim" {
+            let statement = parsed_args
+                .get("statement")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let depends_on = parsed_args
+                .get("depends_on")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let blocking = parsed_args
+                .get("blocking")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let evidence = parsed_args
+                .get("evidence")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let verifier_ref = parsed_args
+                .get("verifier_ref")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let res = {
+                let mut coord = shared.coordinator.lock().await;
+                coord.propose_claim_tool(
+                    route,
+                    step_index,
+                    statement,
+                    depends_on,
+                    blocking,
+                    evidence,
+                    verifier_ref,
+                    shared.now_ms(),
+                )
+            };
+            if !res.actions.is_empty() {
+                let _ = runtime_tx.send(RuntimeEvent::Actions(res.actions));
+            }
+            results.push(ContentBlock::ToolResult {
+                tool_call_id: call.id.clone(),
+                content: res.output,
+                is_error: false,
+            });
+            continue;
+        }
+
+        if call.name == "refute_claim" {
+            let claim_id = parsed_args
+                .get("claim_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let counterexample = parsed_args
+                .get("counterexample")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let verifier_ref = parsed_args
+                .get("verifier_ref")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let res = {
+                let mut coord = shared.coordinator.lock().await;
+                coord.refute_claim_tool(
+                    route,
+                    step_index,
+                    claim_id,
+                    counterexample,
+                    verifier_ref,
+                    shared.now_ms(),
+                )
+            };
+            if !res.actions.is_empty() {
+                let _ = runtime_tx.send(RuntimeEvent::Actions(res.actions));
             }
             results.push(ContentBlock::ToolResult {
                 tool_call_id: call.id.clone(),
@@ -925,9 +1131,10 @@ async fn run_summary_step(
     summary_endpoint: crate::config::ResolvedEndpoint,
     upstream: Arc<dyn UpstreamClient>,
     event_tx: mpsc::UnboundedSender<ProStreamEvent>,
-    action_tx: mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     let mut summary_text = String::new();
+    let sum_model = summary_endpoint.wire_model.clone();
     let gen_fut = upstream.generate_text(
         summary_endpoint,
         prompt,
@@ -939,7 +1146,9 @@ async fn run_summary_step(
         tokio::time::timeout(Duration::from_millis(timeout_ms), gen_fut).await
         && !sum_cancel.is_cancelled()
     {
-        shared.add_usage(usage, &event_tx).await;
+        shared
+            .add_usage(&sum_model, usage, &event_tx, &runtime_tx)
+            .await;
         summary_text = text;
     }
 
@@ -978,7 +1187,7 @@ async fn run_summary_step(
         coord.poll_next_actions(shared.now_ms())
     };
     if !next_actions.is_empty() {
-        let _ = action_tx.send(next_actions);
+        let _ = runtime_tx.send(RuntimeEvent::Actions(next_actions));
     }
 }
 
@@ -992,10 +1201,11 @@ async fn run_synthesis_step(
     mut messages: Vec<ProMessage>,
     upstream: Arc<dyn UpstreamClient>,
     event_tx: mpsc::UnboundedSender<ProStreamEvent>,
-    action_tx: mpsc::UnboundedSender<Vec<CoordinatorAction>>,
+    runtime_tx: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     messages.push(ProMessage::user_text(synthesis_prompt));
 
+    let syn_model = plan.synthesis_endpoint.wire_model.clone();
     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<UpstreamDelta>();
     let call_params = ModelCallParams {
         endpoint: plan.synthesis_endpoint,
@@ -1047,7 +1257,9 @@ async fn run_synthesis_step(
 
     match res {
         Ok(Ok(comp)) => {
-            shared.add_usage(comp.usage, &event_tx).await;
+            shared
+                .add_usage(&syn_model, comp.usage, &event_tx, &runtime_tx)
+                .await;
             *shared.synthesis_stop_reason.lock().await = comp.stop_reason;
             if !answer_started && comp.final_text.trim().is_empty() {
                 *shared.fatal_error.lock().await =
@@ -1057,7 +1269,7 @@ async fn run_synthesis_step(
                 return;
             }
             let done_action = shared.coordinator.lock().await.complete_synthesis();
-            let _ = action_tx.send(vec![done_action]);
+            let _ = runtime_tx.send(RuntimeEvent::Actions(vec![done_action]));
         }
         Ok(Err(err)) => {
             *shared.fatal_error.lock().await = Some(err);

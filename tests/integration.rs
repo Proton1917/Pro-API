@@ -16,11 +16,12 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use pro_api::{
-    AppState, ProCoordinator, PromptLocale, ServerConfig, ToolExecutor, ToolResolution,
-    UpstreamFormatArg, build_router,
+    AppState, ClaimGraph, ClaimStatus, EvidenceTier, ProCoordinator, ProUsage, PromptLocale,
+    ReasoningPolicyKind, ServerConfig, ToolExecutor, ToolResolution, UpstreamFormatArg,
+    build_router,
     coordinator::{
-        CommunicationMode, CoordinatorConfig, CoordinatorRouteSpec, ProRequestControls,
-        RouteOverrideSpec,
+        CommunicationMode, CoordinatorAction, CoordinatorConfig, CoordinatorRouteSpec,
+        ProRequestControls, RouteOverrideSpec,
     },
     is_loopback_bind, parse_model_dsl,
     scanner::RouteId,
@@ -976,4 +977,357 @@ async fn e2e_english_streaming_uses_english_prompts_and_defers_candidate_on_peer
     assert!(body.contains("data: [DONE]"));
     assert!(saw_english_system.load(Ordering::SeqCst) >= 2);
     assert_eq!(saw_english_synthesis.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn claim_graph_deduplicates_tiers_evidence_and_cascades_invalidation_on_refutation() {
+    let mut graph = ClaimGraph::default();
+
+    let first = graph.propose_claim(
+        RouteId(0),
+        "For all positive reals a+b+c=3, f(a,b,c) >= 3",
+        vec![],
+        false,
+        Some("Checked symmetric point a=b=c=1".to_owned()),
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    assert_eq!(first.claim_id, "C1");
+    assert!(!first.deduplicated);
+
+    // Near-duplicate statement from a different route merges onto C1 and elevates status via PeerReview
+    let dup = graph.propose_claim(
+        RouteId(1),
+        "for all positive reals a+b+c=3, f(a,b,c) >= 3!",
+        vec![],
+        false,
+        Some("Corroborated symmetric case".to_owned()),
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    assert_eq!(dup.claim_id, "C1");
+    assert!(dup.deduplicated);
+    assert_eq!(
+        graph.get("C1").unwrap().status,
+        ClaimStatus::Verified(EvidenceTier::PeerReview)
+    );
+
+    // Build transitive dependency chain: C1 -> C2 -> C3
+    let c2 = graph.propose_claim(
+        RouteId(0),
+        "Minimum is uniquely attained at a=b=c=1",
+        vec!["C1".to_owned()],
+        false,
+        None,
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    let c3 = graph.propose_claim(
+        RouteId(1),
+        "Final answer: inequality always holds",
+        vec![c2.claim_id.clone()],
+        false,
+        None,
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    assert_eq!(c2.claim_id, "C2");
+    assert_eq!(c3.claim_id, "C3");
+
+    // Higher-tier SandboxedCode refutation refutes C1 and cascades Stale to both C2 and C3
+    let outcome = graph
+        .refute_claim(
+            "C1",
+            RouteId(2),
+            "Boundary counterexample a=2.99, b=0.005, c=0.005 yields 0.001 < 3",
+            EvidenceTier::SandboxedCode,
+            Some("py#1".to_owned()),
+        )
+        .expect("C1 exists");
+
+    assert_eq!(graph.get("C1").unwrap().status, ClaimStatus::Refuted);
+    assert_eq!(graph.get("C2").unwrap().status, ClaimStatus::Stale);
+    assert_eq!(graph.get("C3").unwrap().status, ClaimStatus::Stale);
+    assert_eq!(outcome.invalidated_claims, vec!["C2", "C3"]);
+    assert_eq!(outcome.affected_routes, vec![RouteId(0), RouteId(1)]);
+}
+
+#[test]
+fn adaptive_policy_spawns_dynamic_route_respects_independent_window_and_hard_token_budget() {
+    let (_primary, dsl) = parse_model_dsl(
+        "deepseek-reasoner:pro(n=2,max_routes=4,steps=4,policy=adaptive,tokens=1000,cost=2.5)",
+    );
+    assert_eq!(dsl.parallelism, Some(2));
+    assert_eq!(dsl.max_routes, Some(4));
+    assert_eq!(dsl.policy, Some(ReasoningPolicyKind::Adaptive));
+    assert_eq!(dsl.total_token_budget, Some(1000));
+    assert_eq!(dsl.max_cost_usd, Some(2.5));
+
+    let specs = vec![
+        CoordinatorRouteSpec {
+            max_steps: 3,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+        CoordinatorRouteSpec {
+            max_steps: 3,
+            model_label: "claude-sonnet-4-5".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+    ];
+    let controls = ProRequestControls {
+        policy: Some(ReasoningPolicyKind::Adaptive),
+        initial_routes: Some(2),
+        max_routes: Some(4),
+        total_token_budget: Some(1000),
+        independent_explore_ms: Some(50.0),
+        min_explore_ms: Some(10.0),
+        ..Default::default()
+    };
+    let mut coord = ProCoordinator::new(CoordinatorConfig::from_controls(
+        "Prove or disprove the boundary inequality.".to_owned(),
+        specs,
+        &controls,
+    ));
+
+    assert_eq!(coord.policy_kind(), ReasoningPolicyKind::Adaptive);
+    assert!(coord.claim_graph_enabled());
+    assert_eq!(coord.route_count(), 2);
+    assert_eq!(coord.max_routes(), 4);
+
+    let initial = coord.poll_next_actions(0.0);
+    assert_eq!(initial.len(), 2);
+
+    // 1. Independent exploration window defers peer message delivery until t >= 50ms
+    let _ = coord.send_peer_message(
+        RouteId(0),
+        0,
+        "B",
+        "evidence",
+        "Early note during independent window",
+        10.0,
+    );
+    let check_early = coord.resolve_tool_call(RouteId(1), 0, "check_peers", "{}");
+    if let ToolResolution::Immediate { output, .. } = check_early {
+        assert!(
+            output.contains("No unread messages"),
+            "peer message must be deferred during independent_explore_ms"
+        );
+    }
+    let _ = coord.poll_next_actions(60.0);
+    let check_after = coord.resolve_tool_call(RouteId(1), 0, "check_peers", "{}");
+    if let ToolResolution::Immediate { output, .. } = check_after {
+        assert!(output.contains("Early note during independent window"));
+    }
+
+    // 2. Proposing a blocking claim under adaptive policy dynamically spawns Route 2!
+    let prop = coord.propose_claim_tool(
+        RouteId(0),
+        0,
+        "Hard boundary lemma near a -> 3",
+        vec![],
+        true,
+        None,
+        None,
+        65.0,
+    );
+    assert_eq!(coord.route_count(), 3);
+    assert!(prop.actions.iter().any(|a| matches!(
+        a,
+        CoordinatorAction::SpawnRoute {
+            route,
+            claim_id,
+            ..
+        } if *route == RouteId(2) && claim_id == "C1"
+    )));
+    assert!(prop.actions.iter().any(|a| matches!(
+        a,
+        CoordinatorAction::StartStep {
+            route,
+            step_index: 0,
+            continuation_prompt: Some(prompt),
+        } if *route == RouteId(2) && prompt.contains("Focus on Claim C1")
+    )));
+
+    // 3. Exhausting hard total_token_budget aborts running routes and transitions to synthesis
+    let budget_actions = coord.record_usage(
+        "gpt-5.4",
+        ProUsage {
+            input_tokens: 700,
+            output_tokens: 350,
+            ..Default::default()
+        },
+        70.0,
+    );
+    assert!(budget_actions.iter().any(|a| matches!(
+        a,
+        CoordinatorAction::AbortStep { reason, .. } if reason == "token_budget_reached"
+    )));
+}
+
+#[test]
+fn best_of_n_policy_disables_communication_and_dynamic_spawning() {
+    let specs = vec![
+        CoordinatorRouteSpec {
+            max_steps: 2,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+        CoordinatorRouteSpec {
+            max_steps: 2,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+    ];
+    let controls = ProRequestControls {
+        policy: Some(ReasoningPolicyKind::BestOfN),
+        max_routes: Some(8),
+        ..Default::default()
+    };
+    let coord = ProCoordinator::new(CoordinatorConfig::from_controls(
+        "Solve 2x + 3 = 11".to_owned(),
+        specs,
+        &controls,
+    ));
+
+    assert_eq!(coord.policy_kind(), ReasoningPolicyKind::BestOfN);
+    assert!(!coord.communication_enabled());
+    assert!(!coord.claim_graph_enabled());
+    assert_eq!(coord.max_routes(), 2);
+}
+
+#[tokio::test]
+async fn e2e_adaptive_dynamic_spawn_and_claim_refutation_streaming() {
+    let saw_dynamic_subtask = Arc::new(AtomicUsize::new(0));
+    let saw_graph_in_synthesis = Arc::new(AtomicUsize::new(0));
+    let route_call_seq = Arc::new(AtomicUsize::new(0));
+
+    let dyn_c = Arc::clone(&saw_dynamic_subtask);
+    let graph_syn_c = Arc::clone(&saw_graph_in_synthesis);
+    let seq_c = Arc::clone(&route_call_seq);
+
+    let mock_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let dyn_c = Arc::clone(&dyn_c);
+            let graph_syn_c = Arc::clone(&graph_syn_c);
+            let seq_c = Arc::clone(&seq_c);
+            async move {
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                let body_str = body.to_string();
+
+                if !is_stream {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "choices": [{
+                                    "message": { "content": "**Testing Blocking Lemma**\n\nEvaluating boundary lemma C1." }
+                                }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 8 }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+
+                if body_str.contains("synthesized record from parallel deep exploration") {
+                    if body_str.contains("[Global Claim & Evidence Graph]")
+                        && body_str.contains("refuted")
+                    {
+                        graph_syn_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Adaptive adjudication: C1 was refuted by boundary counterexample.\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap();
+                }
+
+                let has_tool_result = body_str.contains("\"role\":\"tool\"");
+                let is_dynamic_focus = body_str.contains("Focus on Claim C1");
+
+                let sse = if is_dynamic_focus && !has_tool_result {
+                    dyn_c.fetch_add(1, Ordering::SeqCst);
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_refute\",\"type\":\"function\",\"function\":{\"name\":\"refute_claim\",\"arguments\":\"{\\\"claim_id\\\":\\\"C1\\\",\\\"counterexample\\\":\\\"a=2.99 breaks inequality\\\"}\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else if !has_tool_result && seq_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // First initial route flags a blocking claim C1 -> triggers dynamic spawn of Route 2!
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_claim\",\"type\":\"function\",\"function\":{\"name\":\"propose_claim\",\"arguments\":\"{\\\"statement\\\":\\\"Inequality holds near boundary a->3\\\",\\\"blocking\\\":true}\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sub\",\"type\":\"function\",\"function\":{\"name\":\"submit_candidate\",\"arguments\":\"{\\\"answer\\\":\\\"False near boundary\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_upstream).await.unwrap();
+    });
+
+    let pro_cfg = ServerConfig {
+        upstream_base_url: format!("http://{mock_addr}/v1"),
+        upstream_api_key: Some("test-key".to_owned()),
+        ..ServerConfig::default()
+    };
+    let pro_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pro_addr = pro_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(pro_listener, build_router(AppState::from_config(pro_cfg)))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{pro_addr}/v1/chat/completions"))
+        .json(&json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Check if the inequality holds near a -> 3." }],
+            "pro": {
+                "policy": "adaptive",
+                "initial_routes": 2,
+                "max_routes": 4,
+                "initial_depth": 2,
+                "total_token_budget": 100000,
+                "first_summary_ms": 5.0,
+                "min_explore_ms": 5.0
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Adaptive adjudication: C1 was refuted by boundary counterexample."));
+    assert!(body.contains("data: [DONE]"));
+    assert_eq!(saw_dynamic_subtask.load(Ordering::SeqCst), 1);
+    assert_eq!(saw_graph_in_synthesis.load(Ordering::SeqCst), 1);
 }

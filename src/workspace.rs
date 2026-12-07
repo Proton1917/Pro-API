@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
+use crate::graph::{ClaimGraph, EvidenceTier};
 use crate::scanner::{InlineTagScanner, MessageKind, RouteId};
 use crate::types::PromptLocale;
 
@@ -29,6 +30,7 @@ pub struct ScratchpadEntry {
     pub tool_name: String,
     pub args_preview: String,
     pub output: String,
+    pub evidence_tier: EvidenceTier,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +199,7 @@ pub struct Workspace {
     pub routes: Vec<RouteState>,
     pub board: Vec<Option<BoardEntry>>,
     pub scratchpad: Vec<ScratchpadEntry>,
+    pub claim_graph: ClaimGraph,
     pub tool_dedup: HashMap<String, ToolDedupSlot>,
     pub python_seq: u32,
     pub tool_seq: u32,
@@ -219,6 +222,7 @@ impl Workspace {
             routes,
             board: vec![None; count],
             scratchpad: Vec::new(),
+            claim_graph: ClaimGraph::default(),
             tool_dedup: HashMap::new(),
             python_seq: 0,
             tool_seq: 0,
@@ -230,6 +234,22 @@ impl Workspace {
 
     pub fn route_count(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Dynamically allocate a new route slot in the workspace and summary window.
+    pub fn add_dynamic_route(
+        &mut self,
+        max_steps: u32,
+        model_label: String,
+        initial_note: Option<String>,
+    ) -> RouteId {
+        let id = RouteId(self.routes.len());
+        let mut state = RouteState::new(id, max_steps, model_label);
+        state.pending_continuation_note = initial_note;
+        self.routes.push(state);
+        self.board.push(None);
+        self.summary_window.route_excerpts.push(String::new());
+        id
     }
 
     pub fn format_board(
@@ -279,18 +299,21 @@ impl Workspace {
             });
             for item in self.scratchpad.iter().rev().take(6).rev() {
                 let preview = truncate_chars(&item.output, 280);
+                let tier_label = item.evidence_tier.label(locale);
                 let line = match locale {
                     PromptLocale::Zh => format!(
-                        "- [{} · 路线 {} · {}({})] {}",
+                        "- [{} · {} · 路线 {} · {}({})] {}",
                         item.short_id,
+                        tier_label,
                         item.route.label(total),
                         item.tool_name,
                         item.args_preview,
                         preview
                     ),
                     PromptLocale::En => format!(
-                        "- [{} · Route {} · {}({})] {}",
+                        "- [{} · {} · Route {} · {}({})] {}",
                         item.short_id,
+                        tier_label,
                         item.route.label(total),
                         item.tool_name,
                         item.args_preview,
@@ -299,6 +322,13 @@ impl Workspace {
                 };
                 lines.push(line);
             }
+        }
+        if !self.claim_graph.is_empty() {
+            lines.push(match locale {
+                PromptLocale::Zh => "全局命题与证据图：".to_owned(),
+                PromptLocale::En => "Global claim & evidence graph:".to_owned(),
+            });
+            lines.push(self.claim_graph.format_summary(total, locale, None));
         }
         lines.join("\n")
     }

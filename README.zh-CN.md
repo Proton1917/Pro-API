@@ -5,9 +5,11 @@
 [![CI](https://github.com/Proton1917/Pro-API/actions/workflows/ci.yml/badge.svg)](https://github.com/Proton1917/Pro-API/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-纯 Rust 实现的独立**多路并行协作 Pro 深度推理引擎**与 **OpenAI / Anthropic 双协议 API 网关**（单二进制零外部运行时依赖，同时可作为 Rust 库 `pro_api` 嵌入其他项目）。
+纯 Rust 实现的独立 **Test-time Compute Runtime（推理时计算运行时）** 与 **OpenAI / Anthropic 双协议协作推理 API 网关**（单二进制零外部运行时依赖，同时可作为 Rust 库 `pro_api` 嵌入其他项目）。
 
 对外同时提供 **OpenAI Chat Completions (`/v1/chat/completions`)** 与 **Anthropic Messages (`/v1/messages`)** 两种标准接口；上游支持 OpenAI 兼容厂商（OpenAI、DeepSeek、OpenRouter、xAI、vLLM 等）、Anthropic 官方/代理接口，并支持在同一轮推理中跨协议异构混跑。
+
+> 架构设计详述见 [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md)（含单状态事件循环、全局命题证据图、硬预算账本与等预算消融评测方法）。
 
 ---
 
@@ -37,15 +39,16 @@ flowchart LR
 
 ### 核心特性
 
-- **动态并行路数（`1..=16`）**：可按请求指定 `1` 路深度自检、默认 `4` 路同侪并行协作，或最高 `16` 路并发探索。
-- **逐路独立调制**：支持全局及单路线独立配置步数深度 `max_steps`、工具开关 `tools_enabled`、通信模式 `communication_mode`（`inline` / `tools` / `draft`）、`thinking_budget`、`reasoning_effort`、`temperature` 与 `max_tokens`。
-- **异构多模型并行协作**：支持在同一道题中让 Claude、GPT、DeepSeek 等多个不同模型分路并行推演，互发反例核查（`<send kind="counterexample">` 触发软抢占修正），最后由 `synthesis_model` 综合裁决。
-- **跨路线 Singleflight 工具去重**：相同规范化参数的只读/验算工具在多条并行路线间仅执行一次，并把验算记录共享至工作区草稿板。
-- **中英文提示词自适应**：按用户问题语言自动切换中/英文后台协作提示词、公共看板、收件箱、摘要/汇总提示词、兜底摘要及内置工具描述（含 CJK 字符使用中文，其余使用英文；也可通过 `pro.locale` 或 `X-Pro-Locale` 显式指定 `"zh"` / `"en"`）。
-- **双协议流式输出与防断连保活**：
-  - **OpenAI 下游**：阶段思考摘要流入 `delta.reasoning_content`，最终裁决流入 `delta.content`。
-  - **Anthropic 下游**：严格输出 `thinking` 块（`thinking_delta` + `signature_delta`）与 `text` 块（`text_delta`）；上游调用 Claude 多步工具时自动保留并回放 `thinking.signature`。
-  - 两条 SSE 流式通路在超过 15 秒无事件输出时自动发送 `: keep-alive` 注释帧，防止反向代理超时断连。
+- **可插拔推理策略（`best_of_n` / `fixed_peer` / `adaptive`）**：
+  - `best_of_n`：纯独立并行采样对照基线，便于开展等预算消融评测。
+  - `fixed_peer`：固定路数同侪协作推理（完全兼容 v0.1 默认行为）。
+  - `adaptive`：动态推理拓扑（`initial_routes` → `max_routes`）、共享**全局命题与证据依赖图**，以及由内核调度器控制的阻塞引理动态扩容。
+- **全局命题与证据依赖图 + 证据分级**：路线通过极简高信噪比工具 `propose_claim`、`refute_claim`、`query_graph` 协作维护命题 DAG；相近命题自动去重合并，命题被反例证伪后自动级联标脏所有下游依赖命题并通知受影响路线。确定性验证器 / 代码验算结果拥有高于未验证共识的证据权重。
+- **硬预算账本与独立探索窗口**：支持 `total_token_budget`、`max_cost_usd`、`max_explore_ms` 三重硬约束，触达上限后优雅中止探索并进入最终汇总；支持 `independent_explore_ms` 保留早期独立探索窗口，防止过早锚定丢失多样性。
+- **单状态所有者事件循环**：由主事件循环独占所有路线历史与状态变更，被反例抢占或中止的旧步骤绝不会覆盖新步骤的历史记录。
+- **动态并行路数（`1..=16`）与逐路独立调制**：支持全局及单路线独立配置步数深度 `max_steps` / `initial_depth`、工具开关、通信模式（`inline` / `tools` / `draft`）、`thinking_budget`、`reasoning_effort`、`temperature` 与 `max_tokens`。
+- **异构多模型协作与 Singleflight 去重**：支持 Claude、GPT、DeepSeek 混跑协作；相同参数的验算工具跨路线只执行一次并共享结果。
+- **中英文提示词自适应与双协议 15s SSE 心跳保活**：自动按用户问题语言切换中英文协作提示词与工具描述（支持 `pro.locale` 显式覆盖），并在 OpenAI 与 Anthropic 流式通路上输出 `: keep-alive` 保活帧。
 
 ---
 
@@ -112,14 +115,15 @@ curl http://127.0.0.1:8787/healthz
 ### 1. 模型名内联 DSL（零改代码，兼容所有仅支持填模型名的客户端）
 
 - 默认四路 Pro：`deepseek-reasoner:pro` 或 `claude-sonnet-4-5:pro`
+- 动态拓扑 + 硬预算控制：`deepseek-reasoner:pro(n=4,max_routes=12,steps=6,policy=adaptive,tokens=200000)`
 - 调制并行数、深度、工具、同伴通信与语言：`deepseek-reasoner:pro(n=6,steps=4,tools=off,comm=on,locale=zh)`
 - 异构多模型并行：`pro[anthropic:claude-sonnet-4-5,openai:gpt-5.4,deepseek-reasoner](n=6,steps=5,tools=on)`
 
-支持的 DSL 键：`n`/`parallelism`/`routes`、`steps`/`depth`/`max_steps`、`tools`、`comm`/`communication`、`effort`、`budget`、`locale`/`lang`。
+支持的 DSL 键：`n`/`parallelism`/`routes`、`max_routes`/`max_n`、`steps`/`depth`/`max_steps`、`policy`（`best_of_n` | `fixed_peer` | `adaptive`）、`tokens`/`token_budget`、`cost`/`max_cost`、`tools`、`comm`/`communication`、`effort`、`budget`、`locale`/`lang`。
 
-### 2. 请求体 `"pro"` JSON 字段（最精细，支持逐路独立配置）
+### 2. 请求体 `"pro"` JSON 字段（最精细，支持动态运行时与逐路独立配置）
 
-#### OpenAI 协议 (`POST /v1/chat/completions`)
+#### 自适应推理时计算运行时 (`POST /v1/chat/completions`)
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
@@ -132,13 +136,19 @@ curl http://127.0.0.1:8787/v1/chat/completions \
       {"role": "user", "content": "设正实数满足 a+b+c=3，判断 (ab)^(4/3)+(bc)^(4/3)+(ca)^(4/3) >= 3 是否恒成立"}
     ],
     "pro": {
-      "parallelism": 3,
-      "communication_enabled": true,
+      "policy": "adaptive",
+      "initial_routes": 4,
+      "max_routes": 16,
+      "initial_depth": 6,
+      "total_token_budget": 884736,
+      "max_cost_usd": 2.0,
+      "independent_explore_ms": 4000,
       "locale": "zh",
       "routes": [
         { "model": "anthropic:claude-sonnet-4-5", "max_steps": 5, "thinking_budget": 12000, "tools_enabled": true },
         { "model": "openai:gpt-5.4", "max_steps": 4, "reasoning_effort": "high", "tools_enabled": true },
-        { "model": "deepseek-reasoner", "max_steps": 2, "tools_enabled": false }
+        { "model": "deepseek-reasoner", "max_steps": 4, "tools_enabled": true },
+        { "model": "deepseek-reasoner", "max_steps": 3, "tools_enabled": false }
       ],
       "summary_model": "openai:gpt-4o-mini",
       "synthesis_model": "anthropic:claude-sonnet-4-5"
@@ -177,6 +187,13 @@ curl http://127.0.0.1:8787/v1/messages \
 | `X-Pro-Summary-Model` | `openai:gpt-4o-mini` | 指定阶段摘要模型 |
 | `X-Pro-Synthesis-Model` | `anthropic:claude-opus-4-6` | 指定最终汇总模型 |
 | `X-Pro-Locale` | `zh` | 指定后台协作提示词语言（`zh` \| `en`） |
+| `X-Pro-Policy` | `adaptive` | 推理策略（`best_of_n` \| `fixed_peer` \| `adaptive`） |
+| `X-Pro-Initial-Routes` | `4` | 初始并行路数（`1..=16`） |
+| `X-Pro-Max-Routes` | `16` | `adaptive` 策略下允许动态扩容的最大并行路数（`1..=16`） |
+| `X-Pro-Initial-Depth` | `6` | 初始每路最大探索步数 |
+| `X-Pro-Token-Budget` | `884736` | 探索与摘要阶段全局总 token 硬上限 |
+| `X-Pro-Max-Cost-Usd` | `2.0` | 全局预估美元费用硬上限 |
+| `X-Pro-Independent-Explore-Ms` | `4000` | 独立探索窗口（毫秒），结束后再放行跨路线通信 |
 | `X-Upstream-Api-Key` | `sk-...` | 携带网关 `PRO_API_KEY` 时单独透传调用方自己的上游 Key |
 | `X-Upstream-Base-Url` | `https://api.example.com/v1` | 自定义上游地址（需服务端开启 `--allow-custom-base-url`） |
 | `X-Upstream-Format` | `openai` | 强制指定上游协议（`auto` \| `openai` \| `anthropic`） |

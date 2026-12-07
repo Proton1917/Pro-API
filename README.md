@@ -5,9 +5,11 @@ English | [简体中文](README.zh-CN.md)
 [![CI](https://github.com/Proton1917/Pro-API/actions/workflows/ci.yml/badge.svg)](https://github.com/Proton1917/Pro-API/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A standalone, pure-Rust **multi-route collaborative Pro reasoning engine** and **OpenAI / Anthropic-compatible API gateway** (single static binary with zero runtime dependencies, also embeddable as the `pro_api` Rust library).
+A standalone, pure-Rust **Test-time Compute Runtime** and **OpenAI / Anthropic-compatible collaborative Pro reasoning API gateway** (single static binary with zero runtime dependencies, also embeddable as the `pro_api` Rust library).
 
 Pro-API exposes both **OpenAI Chat Completions (`/v1/chat/completions`)** and **Anthropic Messages (`/v1/messages`)** endpoints while connecting upstream to any OpenAI-compatible provider (OpenAI, DeepSeek, OpenRouter, xAI, vLLM, etc.), Anthropic API, or a **heterogeneous mix of both** within the same reasoning turn.
+
+> Deep dive: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md) covers the v0.2 OS-inspired Test-time Compute Runtime design, Claim-Evidence Graph, hard budget ledger, and iso-budget evaluation methodology.
 
 ---
 
@@ -37,15 +39,18 @@ flowchart LR
 
 ### Key Capabilities
 
-- **Dynamic Parallelism (`1..=16` routes)**: Run 1-route self-verification, default 4-route peer exploration, or up to 16 parallel branches per request.
-- **Per-Route Modulation**: Control `max_steps`, `tools_enabled`, `communication_mode` (`inline` / `tools` / `draft`), `thinking_budget`, `reasoning_effort`, `temperature`, and `max_tokens` globally or independently per route.
-- **Heterogeneous Multi-Model Collaboration**: Let Claude, GPT, and DeepSeek explore the same problem side by side, exchange counterexamples (`<send kind="counterexample">` soft preemption), and converge through a dedicated `synthesis_model`.
-- **Singleflight Tool Deduplication**: Verification tool calls with identical canonical arguments execute once across all routes and share results on the workspace scratchpad.
-- **Bilingual Prompt Adaptation**: Internal coordination prompts, status board, peer inbox, summary/synthesis instructions, and built-in tool schemas automatically adapt between English and Simplified Chinese based on the user's question (or explicit `pro.locale`: `"en"` | `"zh"`).
-- **Dual-Protocol Streaming & Keep-Alive**:
-  - **OpenAI**: Stage thinking summaries stream into `delta.reasoning_content`; final adjudicated answer streams into `delta.content`.
-  - **Anthropic**: Emits compliant `thinking` (`thinking_delta` + `signature_delta`) and `text` (`text_delta`) blocks, and preserves upstream `thinking.signature` across multi-step tool continuations.
-  - Both SSE streams send `: keep-alive` comment frames after 15 seconds of silence to prevent reverse-proxy timeouts.
+- **Pluggable Reasoning Policies (`best_of_n` / `fixed_peer` / `adaptive`)**:
+  - `best_of_n`: Independent parallel sampling baseline for iso-budget comparisons.
+  - `fixed_peer`: Default collaborative peer exploration (v0.1 compatible).
+  - `adaptive`: Dynamic topology (`initial_routes` → `max_routes`), shared **Global Claim-Evidence Dependency Graph**, and kernel-gated route spawning on blocking lemmas.
+- **Global Claim-Evidence Graph & Tiered Verifiers**: Routes register key lemmas via `propose_claim`, refute flawed steps via `refute_claim` (automatically marking transitive downstream dependencies `Stale` and notifying affected routes), and query state via `query_graph`. Deterministic/code verifier outputs carry higher epistemic weight than unverified claims.
+- **Hard Compute Budgets & Independent Exploration Window**: Enforce `total_token_budget`, `max_cost_usd`, and `max_explore_ms` with graceful convergence to synthesis, plus `independent_explore_ms` to preserve early reasoning diversity before cross-route communication activates.
+- **Single-State-Owner Event Loop**: Race-free route history ownership ensures preempted or aborted steps never overwrite newer route state.
+- **Dynamic Parallelism (`1..=16` routes) & Per-Route Modulation**: Control `max_steps` / `initial_depth`, `tools_enabled`, `communication_mode` (`inline` / `tools` / `draft`), `thinking_budget`, `reasoning_effort`, `temperature`, and `max_tokens` globally or independently per route.
+- **Heterogeneous Multi-Model Collaboration & Singleflight Deduplication**: Mix Claude, GPT, and DeepSeek in one turn; identical verification tool calls execute once across all routes and share results.
+- **Bilingual Prompt Adaptation & Dual-Protocol SSE Keep-Alive**:
+  - Auto-switches internal prompts, board, inbox, claim graph, and tool descriptions between English and Simplified Chinese (`pro.locale`: `"en"` | `"zh"`).
+  - Streams OpenAI (`reasoning_content` + `content`) and Anthropic (`thinking` + `text`) with 15s `: keep-alive` heartbeats.
 
 ---
 
@@ -114,16 +119,18 @@ Controls can be combined with precedence: **Model DSL < `X-Pro-*` HTTP Headers <
 Works in any client where you can only configure the model string:
 
 - Default 4-route Pro: `deepseek-reasoner:pro` or `claude-sonnet-4-5:pro`
+- Adaptive dynamic topology with hard token budget:
+  - `deepseek-reasoner:pro(n=4,max_routes=12,steps=6,policy=adaptive,tokens=200000)`
 - Tune parallelism, depth, tools, communication, and locale:
   - `deepseek-reasoner:pro(n=6,steps=4,tools=off,comm=on,locale=en)`
 - Heterogeneous multi-model pool:
   - `pro[anthropic:claude-sonnet-4-5,openai:gpt-5.4,deepseek-reasoner](n=6,steps=5,tools=on)`
 
-Supported DSL keys: `n`/`parallelism`/`routes`, `steps`/`depth`/`max_steps`, `tools`, `comm`/`communication`, `effort`, `budget`, `locale`/`lang`.
+Supported DSL keys: `n`/`parallelism`/`routes`, `max_routes`/`max_n`, `steps`/`depth`/`max_steps`, `policy` (`best_of_n` | `fixed_peer` | `adaptive`), `tokens`/`token_budget`, `cost`/`max_cost`, `tools`, `comm`/`communication`, `effort`, `budget`, `locale`/`lang`.
 
-### 2. Request Body `"pro"` Object (Full Per-Route Control)
+### 2. Request Body `"pro"` Object (Full Per-Route & Runtime Control)
 
-#### OpenAI Protocol (`POST /v1/chat/completions`)
+#### Adaptive Test-time Compute Runtime (`POST /v1/chat/completions`)
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
@@ -136,13 +143,19 @@ curl http://127.0.0.1:8787/v1/chat/completions \
       {"role": "user", "content": "Prove or find a counterexample: for positive reals a+b+c=3, does (ab)^(4/3)+(bc)^(4/3)+(ca)^(4/3) >= 3 always hold?"}
     ],
     "pro": {
-      "parallelism": 3,
-      "communication_enabled": true,
+      "policy": "adaptive",
+      "initial_routes": 4,
+      "max_routes": 16,
+      "initial_depth": 6,
+      "total_token_budget": 884736,
+      "max_cost_usd": 2.0,
+      "independent_explore_ms": 4000,
       "locale": "en",
       "routes": [
         { "model": "anthropic:claude-sonnet-4-5", "max_steps": 5, "thinking_budget": 12000, "tools_enabled": true },
         { "model": "openai:gpt-5.4", "max_steps": 4, "reasoning_effort": "high", "tools_enabled": true },
-        { "model": "deepseek-reasoner", "max_steps": 2, "tools_enabled": false }
+        { "model": "deepseek-reasoner", "max_steps": 4, "tools_enabled": true },
+        { "model": "deepseek-reasoner", "max_steps": 3, "tools_enabled": false }
       ],
       "summary_model": "openai:gpt-4o-mini",
       "synthesis_model": "anthropic:claude-sonnet-4-5"
@@ -181,6 +194,13 @@ curl http://127.0.0.1:8787/v1/messages \
 | `X-Pro-Summary-Model` | `openai:gpt-4o-mini` | Override summary model |
 | `X-Pro-Synthesis-Model` | `anthropic:claude-opus-4-6` | Override final synthesis model |
 | `X-Pro-Locale` | `en` | Override internal collaboration prompt locale (`zh` \| `en`) |
+| `X-Pro-Policy` | `adaptive` | Reasoning policy (`best_of_n` \| `fixed_peer` \| `adaptive`) |
+| `X-Pro-Initial-Routes` | `4` | Initial parallel routes (`1..=16`) |
+| `X-Pro-Max-Routes` | `16` | Maximum dynamic routes under `adaptive` policy (`1..=16`) |
+| `X-Pro-Initial-Depth` | `6` | Initial per-route max step depth |
+| `X-Pro-Token-Budget` | `884736` | Hard total token cap across exploration & summaries |
+| `X-Pro-Max-Cost-Usd` | `2.0` | Hard estimated USD spend cap |
+| `X-Pro-Independent-Explore-Ms` | `4000` | Independent exploration window (ms) before peer broadcasting |
 | `X-Upstream-Api-Key` | `sk-...` | Pass caller's own upstream provider key alongside gateway `PRO_API_KEY` |
 | `X-Upstream-Base-Url` | `https://api.example.com/v1` | Custom upstream URL (only allowed when `--allow-custom-base-url` is enabled) |
 | `X-Upstream-Format` | `openai` | Force upstream protocol (`auto` \| `openai` \| `anthropic`) |

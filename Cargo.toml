@@ -1,9 +1,9 @@
 [package]
 name = "pro-api"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Standalone multi-route collaborative Pro reasoning engine and OpenAI/Anthropic-compatible API gateway"
+description = "Standalone Test-time Compute Runtime and OpenAI/Anthropic-compatible collaborative Pro reasoning API gateway"
 license = "MIT"
 repository = "https://github.com/Proton1917/Pro-API"
 homepage = "https://github.com/Proton1917/Pro-API"
