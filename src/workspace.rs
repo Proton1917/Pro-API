@@ -197,6 +197,7 @@ impl SummaryWindow {
 
 pub struct Workspace {
     pub routes: Vec<RouteState>,
+    pub naming_route_bound: usize,
     pub board: Vec<Option<BoardEntry>>,
     pub scratchpad: Vec<ScratchpadEntry>,
     pub claim_graph: ClaimGraph,
@@ -211,6 +212,11 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(route_specs: Vec<(u32, String)>) -> Self {
         let count = route_specs.len().max(1);
+        Self::with_naming_bound(route_specs, count)
+    }
+
+    pub fn with_naming_bound(route_specs: Vec<(u32, String)>, naming_route_bound: usize) -> Self {
+        let count = route_specs.len().max(1);
         let routes = route_specs
             .into_iter()
             .enumerate()
@@ -220,6 +226,7 @@ impl Workspace {
             .collect();
         Self {
             routes,
+            naming_route_bound: naming_route_bound.max(count),
             board: vec![None; count],
             scratchpad: Vec::new(),
             claim_graph: ClaimGraph::default(),
@@ -230,6 +237,10 @@ impl Workspace {
             summary_window: SummaryWindow::with_routes(count),
             published_titles: Vec::new(),
         }
+    }
+
+    pub fn naming_bound(&self) -> usize {
+        self.naming_route_bound.max(self.routes.len())
     }
 
     pub fn route_count(&self) -> usize {
@@ -259,6 +270,7 @@ impl Workspace {
         locale: PromptLocale,
     ) -> String {
         let total = self.route_count();
+        let naming = self.naming_bound();
         let mut lines = Vec::new();
         for idx in (0..total).map(RouteId) {
             if let Some(target) = filter
@@ -266,7 +278,7 @@ impl Workspace {
             {
                 continue;
             }
-            let label = idx.label(total);
+            let label = idx.label(naming);
             match locale {
                 PromptLocale::Zh => {
                     let marker = if idx == viewer { " (本路)" } else { "" };
@@ -305,7 +317,7 @@ impl Workspace {
                         "- [{} · {} · 路线 {} · {}({})] {}",
                         item.short_id,
                         tier_label,
-                        item.route.label(total),
+                        item.route.label(naming),
                         item.tool_name,
                         item.args_preview,
                         preview
@@ -314,7 +326,7 @@ impl Workspace {
                         "- [{} · {} · Route {} · {}({})] {}",
                         item.short_id,
                         tier_label,
-                        item.route.label(total),
+                        item.route.label(naming),
                         item.tool_name,
                         item.args_preview,
                         preview
@@ -328,7 +340,7 @@ impl Workspace {
                 PromptLocale::Zh => "全局命题与证据图：".to_owned(),
                 PromptLocale::En => "Global claim & evidence graph:".to_owned(),
             });
-            lines.push(self.claim_graph.format_summary(total, locale, None));
+            lines.push(self.claim_graph.format_summary(naming, locale, None));
         }
         lines.join("\n")
     }

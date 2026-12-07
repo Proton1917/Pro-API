@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{BudgetLedger, BudgetLimits};
-use crate::graph::{ClaimGraph, EvidenceTier};
+use crate::graph::{ClaimGraph, ClaimStatus, EvidenceTier};
 use crate::policy::{
     ReasoningPolicy, ReasoningPolicyKind, build_policy, select_spawn_template_index,
 };
@@ -302,6 +302,7 @@ pub struct ProCoordinator {
 impl ProCoordinator {
     pub fn new(cfg: CoordinatorConfig) -> Self {
         let initial_template_count = cfg.routes.len().max(1);
+        let naming_bound = cfg.max_routes.max(initial_template_count);
         let ws_specs = cfg
             .routes
             .iter()
@@ -321,7 +322,7 @@ impl ProCoordinator {
             policy,
             ledger,
             initial_template_count,
-            ws: Workspace::new(ws_specs),
+            ws: Workspace::with_naming_bound(ws_specs, naming_bound),
             stage: TurnStage::Exploring,
             started_at_ms: None,
             last_progress_summary_at_ms: None,
@@ -338,6 +339,14 @@ impl ProCoordinator {
 
     pub fn max_routes(&self) -> usize {
         self.cfg.max_routes
+    }
+
+    pub fn naming_route_bound(&self) -> usize {
+        self.ws.naming_bound().max(self.cfg.max_routes)
+    }
+
+    pub fn remaining_token_budget(&self) -> Option<u64> {
+        self.ledger.remaining_tokens()
     }
 
     pub fn policy_kind(&self) -> ReasoningPolicyKind {
@@ -405,9 +414,10 @@ impl ProCoordinator {
     /// Byte-identical across routes sharing the same `CommunicationMode` so Step 0 shares provider prefix KV cache.
     pub fn system_prompt_for_route(&self, route: RouteId) -> String {
         let total = self.route_count();
+        let naming = self.naming_route_bound();
         let mode = self.route_comm_mode(route);
         let locale = self.cfg.locale;
-        if total == 1 {
+        if naming == 1 {
             return match (locale, mode) {
                 (PromptLocale::Zh, CommunicationMode::Draft) => {
                     "请针对当前问题进行多步深度推导与反例自检，在确认边界无误后写出完整候选结论与关键依据。".to_owned()
@@ -424,7 +434,7 @@ impl ProCoordinator {
             };
         }
 
-        let labels: Vec<String> = (0..total).map(|i| RouteId(i).label(total)).collect();
+        let labels: Vec<String> = (0..total).map(|i| RouteId(i).label(naming)).collect();
         let roster = match locale {
             PromptLocale::Zh => labels.join("、"),
             PromptLocale::En => labels.join(", "),
@@ -595,10 +605,15 @@ impl ProCoordinator {
             };
         }
 
-        let evidence_tier = verifier_ref
+        let resolved_tier = verifier_ref
             .as_deref()
-            .and_then(|vref| self.lookup_verifier_tier(vref))
-            .unwrap_or(EvidenceTier::ModelSelf);
+            .and_then(|vref| self.lookup_verifier_tier(vref));
+        let valid_verifier_ref = if resolved_tier.is_some() {
+            verifier_ref
+        } else {
+            None
+        };
+        let evidence_tier = resolved_tier.unwrap_or(EvidenceTier::ModelSelf);
 
         let outcome = self.ws.claim_graph.propose_claim(
             sender,
@@ -607,8 +622,30 @@ impl ProCoordinator {
             blocking,
             evidence,
             evidence_tier,
-            verifier_ref,
+            valid_verifier_ref,
         );
+
+        if let Some(existing) = self.ws.claim_graph.get(&outcome.claim_id)
+            && matches!(existing.status, ClaimStatus::Refuted)
+        {
+            let refute_detail = existing
+                .refutations
+                .last()
+                .map(|r| r.summary.as_str())
+                .unwrap_or_default();
+            let output = match locale {
+                PromptLocale::Zh => format!(
+                    "注意：命题 {} 此前已被证伪（{}），请勿继续依赖该结论。",
+                    outcome.claim_id, refute_detail
+                ),
+                PromptLocale::En => format!(
+                    "Warning: claim {} has already been refuted ({}); do not rely on it.",
+                    outcome.claim_id, refute_detail
+                ),
+            };
+            let actions = self.poll_next_actions(now_ms);
+            return PeerSendResult { output, actions };
+        }
 
         let milestone = match locale {
             PromptLocale::Zh => format!(
@@ -686,16 +723,23 @@ impl ProCoordinator {
             };
         }
 
-        let tier = verifier_ref
+        let resolved_tier = verifier_ref
             .as_deref()
-            .and_then(|vref| self.lookup_verifier_tier(vref))
-            .unwrap_or(EvidenceTier::PeerReview);
+            .and_then(|vref| self.lookup_verifier_tier(vref));
+        let valid_verifier_ref = if resolved_tier.is_some() {
+            verifier_ref
+        } else {
+            None
+        };
+        let tier = resolved_tier.unwrap_or(EvidenceTier::PeerReview);
 
-        let Some(outcome) =
-            self.ws
-                .claim_graph
-                .refute_claim(claim_id, sender, counterexample, tier, verifier_ref)
-        else {
+        let Some(outcome) = self.ws.claim_graph.refute_claim(
+            claim_id,
+            sender,
+            counterexample,
+            tier,
+            valid_verifier_ref,
+        ) else {
             return PeerSendResult {
                 output: match locale {
                     PromptLocale::Zh => format!("未找到命题 {claim_id}。"),
@@ -706,7 +750,7 @@ impl ProCoordinator {
         };
 
         let mut actions = Vec::new();
-        let total = self.route_count();
+        let naming = self.naming_route_bound();
         let stale_clause = if outcome.invalidated_claims.is_empty() {
             String::new()
         } else {
@@ -751,7 +795,7 @@ impl ProCoordinator {
         } else {
             self.ws.interaction_log.push(format!(
                 "{} refuted {}: {}",
-                sender.label(total),
+                sender.label(naming),
                 outcome.claim_id,
                 truncate_chars(counterexample.trim(), 240)
             ));
@@ -926,6 +970,7 @@ impl ProCoordinator {
         canonical_args: &str,
     ) -> ToolResolution {
         let total = self.route_count();
+        let naming = self.naming_route_bound();
         let locale = self.cfg.locale;
         if route_idx.0 >= total {
             return ToolResolution::Immediate {
@@ -941,7 +986,7 @@ impl ProCoordinator {
             let summary = self
                 .ws
                 .claim_graph
-                .format_summary(total, locale, filter.as_deref());
+                .format_summary(naming, locale, filter.as_deref());
             return ToolResolution::Immediate {
                 output: summary,
                 candidate_accepted: false,
@@ -955,12 +1000,12 @@ impl ProCoordinator {
                 .and_then(|r| RouteId::parse(&r, total));
             let board_text = self.ws.format_board(route_idx, filter, locale);
             let inbox_text = self.ws.routes[route_idx.0]
-                .drain_inbox_formatted(total, locale)
+                .drain_inbox_formatted(naming, locale)
                 .unwrap_or_else(|| match locale {
                     PromptLocale::Zh => "收件箱暂无未读消息。".to_owned(),
                     PromptLocale::En => "No unread messages in your inbox.".to_owned(),
                 });
-            let label = route_idx.label(total);
+            let label = route_idx.label(naming);
             let out = match locale {
                 PromptLocale::Zh => format!(
                     "你的路线标识为 {label}。\n当前各路近况：\n{board_text}\n\n{inbox_text}"
@@ -989,7 +1034,7 @@ impl ProCoordinator {
                 && route_state.can_continue()
             {
                 let unread = route_state
-                    .drain_inbox_formatted(total, locale)
+                    .drain_inbox_formatted(naming, locale)
                     .unwrap_or_default();
                 let deferred_msg = match locale {
                     PromptLocale::Zh => format!(
@@ -1048,7 +1093,7 @@ impl ProCoordinator {
                     PromptLocale::En => format!("[shared cache {short_id}]\n{output}"),
                 };
                 if let Some(unread) =
-                    self.ws.routes[route_idx.0].drain_inbox_formatted(total, locale)
+                    self.ws.routes[route_idx.0].drain_inbox_formatted(naming, locale)
                 {
                     combined.push_str("\n\n");
                     combined.push_str(&unread);
@@ -1085,8 +1130,71 @@ impl ProCoordinator {
         is_error: bool,
         now_ms: f64,
     ) -> String {
-        if let Some(route_state) = self.ws.routes.get_mut(route_idx.0) {
+        self.finish_external_tool_inner(
+            route_idx,
+            true,
+            dedup_key,
+            tool_name,
+            args_preview,
+            raw_output,
+            is_error,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_background_singleflight_tool(
+        &mut self,
+        origin_route: RouteId,
+        dedup_key: &str,
+        tool_name: &str,
+        args_preview: &str,
+        raw_output: &str,
+        is_error: bool,
+        now_ms: f64,
+    ) -> String {
+        self.finish_external_tool_inner(
+            origin_route,
+            false,
+            Some(dedup_key),
+            tool_name,
+            args_preview,
+            raw_output,
+            is_error,
+            now_ms,
+        )
+    }
+
+    pub(crate) fn clear_inflight_dedup_slot(&mut self, dedup_key: &str) {
+        if matches!(
+            self.ws.tool_dedup.get(dedup_key),
+            Some(ToolDedupSlot::Inflight)
+        ) {
+            self.ws.tool_dedup.remove(dedup_key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_external_tool_inner(
+        &mut self,
+        route_idx: RouteId,
+        decrement_route_active: bool,
+        dedup_key: Option<&str>,
+        tool_name: &str,
+        args_preview: &str,
+        raw_output: &str,
+        is_error: bool,
+        now_ms: f64,
+    ) -> String {
+        if decrement_route_active && let Some(route_state) = self.ws.routes.get_mut(route_idx.0) {
             route_state.active_external_tools = route_state.active_external_tools.saturating_sub(1);
+        }
+
+        if is_error {
+            if let Some(key) = dedup_key {
+                self.clear_inflight_dedup_slot(key);
+            }
+            return raw_output.to_owned();
         }
 
         if let Some(key) = dedup_key
@@ -1104,7 +1212,7 @@ impl ProCoordinator {
         };
 
         if let Some(key) = dedup_key {
-            if !is_error && is_deduplicable_tool(tool_name) {
+            if is_deduplicable_tool(tool_name) {
                 self.ws.tool_dedup.insert(
                     key.to_owned(),
                     ToolDedupSlot::Completed {
@@ -1157,12 +1265,12 @@ impl ProCoordinator {
     }
 
     pub fn drain_route_inbox_appendix(&mut self, route_idx: RouteId) -> String {
-        let total = self.route_count();
+        let naming = self.naming_route_bound();
         let locale = self.cfg.locale;
         self.ws
             .routes
             .get_mut(route_idx.0)
-            .and_then(|r| r.drain_inbox_formatted(total, locale))
+            .and_then(|r| r.drain_inbox_formatted(naming, locale))
             .unwrap_or_default()
     }
 
@@ -1221,12 +1329,13 @@ impl ProCoordinator {
             self.ws.routes[idx.0].inbox.clear();
         }
 
-        let label = idx.label(total);
+        let naming = self.naming_route_bound();
+        let label = idx.label(naming);
         let locale = self.cfg.locale;
         let candidate_instruction = self.candidate_instruction(mode);
         if has_unread && can_continue {
             let unread = self.ws.routes[idx.0]
-                .drain_inbox_formatted(total, locale)
+                .drain_inbox_formatted(naming, locale)
                 .unwrap_or_default();
             let board = self.ws.format_board(idx, None, locale);
             self.ws.routes[idx.0].step_index += 1;
@@ -1301,7 +1410,8 @@ impl ProCoordinator {
 
         let mut actions = Vec::new();
         if self.cfg.communication_enabled {
-            let failed_label = failed_idx.label(total);
+            let naming = self.naming_route_bound();
+            let failed_label = failed_idx.label(naming);
             let notice = match self.cfg.locale {
                 PromptLocale::Zh => format!(
                     "路线 {failed_label} 因连接异常已离线，无需等待其回复，请基于现有依据独立核验。"
@@ -1491,7 +1601,7 @@ impl ProCoordinator {
         now_ms: f64,
         actions: &mut Vec<CoordinatorAction>,
     ) {
-        let total = self.route_count();
+        let naming = self.naming_route_bound();
         let started_at = *self.started_at_ms.get_or_insert(now_ms);
         let defer = self.in_independent_phase(now_ms, started_at);
 
@@ -1521,12 +1631,12 @@ impl ProCoordinator {
         let body = truncate_chars(&body, 280);
         let recipients = targets
             .iter()
-            .map(|target| target.label(total))
+            .map(|target| target.label(naming))
             .collect::<Vec<_>>()
             .join(",");
         self.ws.interaction_log.push(format!(
             "{} -> {recipients}: [{}] {body}",
-            sender.label(total),
+            sender.label(naming),
             kind.label()
         ));
         self.pending_interactions.push_back(PendingInteraction {
@@ -1545,7 +1655,7 @@ impl ProCoordinator {
         now_ms: f64,
         actions: &mut Vec<CoordinatorAction>,
     ) {
-        let total = self.route_count();
+        let naming = self.naming_route_bound();
         let to_mode = self.route_comm_mode(to);
         let candidate_instruction = self.candidate_instruction(to_mode);
         let can_continue = self.ws.routes[to.0].can_continue();
@@ -1559,7 +1669,7 @@ impl ProCoordinator {
             .inbox
             .push_back(PeerMessage { from, kind, body });
 
-        let label = to.label(total);
+        let label = to.label(naming);
         let locale = self.cfg.locale;
         match self.ws.routes[to.0].phase {
             RoutePhase::RunningStep => {
@@ -1580,7 +1690,7 @@ impl ProCoordinator {
                         1_600,
                     );
                     let unread = self.ws.routes[to.0]
-                        .drain_inbox_formatted(total, locale)
+                        .drain_inbox_formatted(naming, locale)
                         .unwrap_or_default();
                     let board = self.ws.format_board(to, None, locale);
                     self.ws.routes[to.0].step_digests.push(match locale {
@@ -1613,7 +1723,7 @@ impl ProCoordinator {
             RoutePhase::WaitingForPeers => {
                 if can_continue {
                     let unread = self.ws.routes[to.0]
-                        .drain_inbox_formatted(total, locale)
+                        .drain_inbox_formatted(naming, locale)
                         .unwrap_or_default();
                     let board = self.ws.format_board(to, None, locale);
                     self.ws.routes[to.0].step_index += 1;
@@ -1631,7 +1741,7 @@ impl ProCoordinator {
             }
             RoutePhase::CandidateSubmitted if kind != MessageKind::SystemNotice => {
                 let unread = self.ws.routes[to.0]
-                    .drain_inbox_formatted(total, locale)
+                    .drain_inbox_formatted(naming, locale)
                     .unwrap_or_default();
                 let prev_answer = self.ws.routes[to.0]
                     .candidate
@@ -1707,16 +1817,16 @@ impl ProCoordinator {
             .map(|r| r.route);
 
         if let Some(target) = earliest {
-            let total = self.route_count();
+            let naming = self.naming_route_bound();
             let locale = self.cfg.locale;
             let board = self.ws.format_board(target, None, locale);
             let mode = self.route_comm_mode(target);
             let candidate_instruction = self.candidate_instruction(mode);
-            let label = target.label(total);
+            let label = target.label(naming);
             let route = &mut self.ws.routes[target.0];
             if route.can_continue() {
                 let unread = route
-                    .drain_inbox_formatted(total, locale)
+                    .drain_inbox_formatted(naming, locale)
                     .unwrap_or_default();
                 route.step_index += 1;
                 route.waiting_since_ms = None;
@@ -1733,6 +1843,20 @@ impl ProCoordinator {
             } else {
                 route.phase = RoutePhase::CandidateSubmitted;
             }
+        }
+    }
+
+    fn effective_consensus_quorum(&self) -> Option<usize> {
+        let total = self.route_count();
+        if total > self.initial_template_count {
+            let dynamic_q = (total >= 3).then_some((total * 3).div_ceil(4));
+            match (self.cfg.consensus_quorum, dynamic_q) {
+                (Some(q), Some(dq)) => Some(q.max(dq)),
+                (Some(q), None) => Some(q),
+                (None, dq) => dq,
+            }
+        } else {
+            self.cfg.consensus_quorum
         }
     }
 
@@ -1766,7 +1890,13 @@ impl ProCoordinator {
             return false;
         }
 
-        if let Some(quorum) = self.cfg.consensus_quorum {
+        // Do not let unverified majority consensus abort active focus routes while a blocking or challenged claim is unresolved.
+        if self.claim_graph_enabled() && self.ws.claim_graph.has_unresolved_blocking_or_challenged()
+        {
+            return false;
+        }
+
+        if let Some(quorum) = self.effective_consensus_quorum() {
             let submitted: Vec<&CandidateAnswer> = self
                 .ws
                 .routes
@@ -1942,6 +2072,7 @@ impl ProCoordinator {
 
     fn build_synthesis_prompt(&self) -> String {
         let total = self.route_count();
+        let naming = self.naming_route_bound();
         let locale = self.cfg.locale;
         let distinct_models: std::collections::HashSet<&str> = self
             .ws
@@ -1959,7 +2090,7 @@ impl ProCoordinator {
 
         for idx in (0..total).map(RouteId) {
             let r = &self.ws.routes[idx.0];
-            let label = idx.label(total);
+            let label = idx.label(naming);
             let model_suffix = if show_model_tag && !r.model_label.is_empty() {
                 match locale {
                     PromptLocale::Zh => format!(" · 模型 {}", r.model_label),
@@ -2005,7 +2136,7 @@ impl ProCoordinator {
         }
 
         if !self.ws.claim_graph.is_empty() {
-            let graph_summary = self.ws.claim_graph.format_summary(total, locale, None);
+            let graph_summary = self.ws.claim_graph.format_summary(naming, locale, None);
             parts.push(match locale {
                 PromptLocale::Zh => format!("【全局命题与证据依赖图】\n{graph_summary}"),
                 PromptLocale::En => format!("[Global Claim & Evidence Graph]\n{graph_summary}"),

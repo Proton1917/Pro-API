@@ -370,7 +370,7 @@ fn process_anthropic_sse_json(
                 .and_then(|m| m.get("usage"))
                 .and_then(Value::as_object)
             {
-                usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 usage.cache_read_input_tokens = u
                     .get("cache_read_input_tokens")
@@ -380,6 +380,10 @@ fn process_anthropic_sse_json(
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                usage.input_tokens = raw_in
+                    .saturating_add(usage.cache_read_input_tokens)
+                    .saturating_add(usage.cache_creation_input_tokens);
+                let _ = delta_tx.send(UpstreamDelta::Usage(*usage));
             }
         }
         "content_block_start" => {
@@ -505,6 +509,7 @@ fn process_anthropic_sse_json(
                 .and_then(Value::as_u64)
             {
                 usage.output_tokens = out;
+                let _ = delta_tx.send(UpstreamDelta::Usage(*usage));
             }
         }
         _ => {}
@@ -559,8 +564,19 @@ pub async fn generate_anthropic_text(
 
     let mut usage = ProUsage::default();
     if let Some(u) = val.get("usage") {
-        usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
         usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        usage.cache_read_input_tokens = u
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.cache_creation_input_tokens = u
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.input_tokens = raw_in
+            .saturating_add(usage.cache_read_input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens);
     }
     Ok((text, usage))
 }

@@ -154,6 +154,7 @@ pub struct ResolvedEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub wire_model: String,
+    pub untrusted_custom_url: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -519,7 +520,7 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     false
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_ipv6(v6),
@@ -696,6 +697,8 @@ impl ServerConfig {
             }
         };
 
+        let untrusted_custom_url =
+            validated_caller_url.is_some() && !self.allow_private_custom_base_url_for_tests;
         let base_url = if let Some(url) = validated_caller_url {
             url
         } else if let Some(url) = operator_override_base_url
@@ -763,6 +766,7 @@ impl ServerConfig {
             base_url,
             api_key,
             wire_model: wire_model.to_owned(),
+            untrusted_custom_url,
         })
     }
 

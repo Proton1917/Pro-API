@@ -312,6 +312,7 @@ fn process_openai_sse_json(
         {
             usage.cache_read_input_tokens = cached;
         }
+        let _ = delta_tx.send(UpstreamDelta::Usage(*usage));
     }
 
     let Some(choices) = val.get("choices").and_then(Value::as_array) else {

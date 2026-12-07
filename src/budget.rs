@@ -145,12 +145,15 @@ pub fn default_model_pricing_per_1m(model: &str) -> (f64, f64) {
 
 pub fn estimate_usage_cost_usd(model: &str, usage: ProUsage) -> f64 {
     let (in_rate, out_rate) = default_model_pricing_per_1m(model);
-    let cached_discount = 0.25;
-    let non_cached_in = usage
+    let cached_read_rate = 0.25;
+    let cache_write_rate = 1.25;
+    let uncached_in = usage
         .input_tokens
-        .saturating_sub(usage.cache_read_input_tokens);
-    let input_cost = (non_cached_in as f64 * in_rate
-        + usage.cache_read_input_tokens as f64 * in_rate * cached_discount)
+        .saturating_sub(usage.cache_read_input_tokens)
+        .saturating_sub(usage.cache_creation_input_tokens);
+    let input_cost = (uncached_in as f64 * in_rate
+        + usage.cache_read_input_tokens as f64 * in_rate * cached_read_rate
+        + usage.cache_creation_input_tokens as f64 * in_rate * cache_write_rate)
         / 1_000_000.0;
     let output_cost = usage.output_tokens as f64 * out_rate / 1_000_000.0;
     input_cost + output_cost

@@ -110,6 +110,17 @@ pub fn extract_upstream_api_key(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn verify_server_auth(
     config: &ServerConfig,
     caller_key: Option<&str>,
@@ -118,7 +129,7 @@ pub fn verify_server_auth(
         return Ok(());
     };
     match caller_key {
-        Some(actual) if actual == expected => Ok(()),
+        Some(actual) if constant_time_eq(actual.as_bytes(), expected.as_bytes()) => Ok(()),
         _ => Err(StatusCode::UNAUTHORIZED),
     }
 }

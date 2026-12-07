@@ -168,17 +168,25 @@ impl ClaimGraph {
     ) -> ProposeClaimOutcome {
         let clean_stmt = statement.trim();
         let norm_key = normalize_statement_key(clean_stmt);
+        let clean_verifier_ref = verifier_ref
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let clean_evidence = evidence_summary
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                clean_verifier_ref
+                    .as_ref()
+                    .map(|vref| format!("Verified via {vref}"))
+            });
 
         if let Some(existing_id) = self.dedup_key_to_id.get(&norm_key).cloned()
             && let Some(node) = self.get_mut(&existing_id)
         {
-            if is_blocking {
+            if is_blocking && !matches!(node.status, ClaimStatus::Refuted) {
                 node.is_blocking = true;
             }
-            if let Some(ev) = evidence_summary
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(ev) = clean_evidence {
                 let effective_tier =
                     if proposer != node.proposer && evidence_tier == EvidenceTier::ModelSelf {
                         EvidenceTier::PeerReview
@@ -188,7 +196,7 @@ impl ClaimGraph {
                 node.supporting_evidence.push(EvidenceItem {
                     source_route: proposer,
                     tier: effective_tier,
-                    verifier_ref,
+                    verifier_ref: clean_verifier_ref,
                     summary: truncate_chars(&ev, 400),
                 });
                 if !matches!(node.status, ClaimStatus::Refuted) {
@@ -212,14 +220,11 @@ impl ClaimGraph {
 
         let mut supporting_evidence = Vec::new();
         let mut status = ClaimStatus::Unverified;
-        if let Some(ev) = evidence_summary
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(ev) = clean_evidence {
             supporting_evidence.push(EvidenceItem {
                 source_route: proposer,
                 tier: evidence_tier,
-                verifier_ref,
+                verifier_ref: clean_verifier_ref,
                 summary: truncate_chars(&ev, 400),
             });
             if evidence_tier >= EvidenceTier::SandboxedCode {
@@ -375,6 +380,20 @@ impl ClaimGraph {
         }
     }
 
+    /// True while any contested or blocking bottleneck claim lacks code/formal verification or refutation.
+    pub fn has_unresolved_blocking_or_challenged(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            matches!(n.status, ClaimStatus::Challenged)
+                || (n.is_blocking
+                    && !matches!(
+                        n.status,
+                        ClaimStatus::Refuted
+                            | ClaimStatus::Verified(EvidenceTier::SandboxedCode)
+                            | ClaimStatus::Verified(EvidenceTier::DeterministicVerifier)
+                    ))
+        })
+    }
+
     /// Render a compact, token-efficient summary of the claim graph for routes or the synthesis judge.
     pub fn format_summary(
         &self,
@@ -504,9 +523,89 @@ fn normalize_claim_id(raw: &str) -> String {
 }
 
 fn normalize_statement_key(stmt: &str) -> String {
-    stmt.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .take(96)
-        .collect()
+    let canonical_ops = stmt
+        .trim()
+        .replace("<=>", "↔")
+        .replace("<->", "↔")
+        .replace("<=", "≤")
+        .replace(">=", "≥")
+        .replace("!=", "≠")
+        .replace("->", "→")
+        .replace("=>", "⇒");
+    let stripped =
+        canonical_ops.trim_end_matches(['.', '。', '!', '！', ';', '；', ',', '，', '?', '？']);
+
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        let mapped = match ch {
+            '−' => '-',
+            '×' => '*',
+            '÷' => '/',
+            other => other,
+        };
+        if mapped.is_alphanumeric() {
+            out.extend(mapped.to_lowercase());
+        } else if is_semantic_math_or_logic_char(mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+fn is_semantic_math_or_logic_char(c: char) -> bool {
+    matches!(
+        c,
+        '+' | '-'
+            | '*'
+            | '·'
+            | '/'
+            | '%'
+            | '^'
+            | '='
+            | '<'
+            | '>'
+            | '≠'
+            | '≤'
+            | '≥'
+            | '≈'
+            | '≡'
+            | '∼'
+            | '∝'
+            | '±'
+            | '∓'
+            | '∞'
+            | '∀'
+            | '∃'
+            | '∈'
+            | '∉'
+            | '⊂'
+            | '⊆'
+            | '⊃'
+            | '⊇'
+            | '∪'
+            | '∩'
+            | '∧'
+            | '∨'
+            | '¬'
+            | '~'
+            | '!'
+            | '|'
+            | '&'
+            | '→'
+            | '⇒'
+            | '↔'
+            | '√'
+            | '∑'
+            | '∏'
+            | '∫'
+            | '∂'
+            | '∇'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '_'
+    )
 }

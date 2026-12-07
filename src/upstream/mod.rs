@@ -1,11 +1,15 @@
 pub mod anthropic;
 pub mod openai;
 
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::ResolvedEndpoint;
+use crate::config::{ResolvedEndpoint, is_blocked_ip};
 use crate::types::{
     ContentBlock, ProMessage, ProToolDefinition, ProUsage, StopReason, UpstreamProtocol,
 };
@@ -26,6 +30,7 @@ pub struct ModelCallParams {
 pub enum UpstreamDelta {
     Reasoning(String),
     Text(String),
+    Usage(ProUsage),
 }
 
 #[derive(Clone, Debug)]
@@ -62,9 +67,51 @@ pub trait UpstreamClient: Send + Sync {
     ) -> Result<(String, ProUsage), String>;
 }
 
+struct PublicOnlyDnsResolver;
+
+impl Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().trim_end_matches('.').to_owned();
+        Box::pin(async move {
+            let host_lower = host.to_ascii_lowercase();
+            if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked loopback host '{host}'"),
+                )
+                .into());
+            }
+            let resolved: Vec<SocketAddr> =
+                tokio::task::spawn_blocking(move || (host.as_str(), 0).to_socket_addrs())
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("DNS task error: {e}")))??
+                    .collect();
+            if resolved.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "custom upstream host resolved to no addresses",
+                )
+                .into());
+            }
+            for addr in &resolved {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF guard blocked non-public resolved IP '{}'", addr.ip()),
+                    )
+                    .into());
+                }
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpUpstreamClient {
     http: reqwest::Client,
+    untrusted_http: reqwest::Client,
 }
 
 impl HttpUpstreamClient {
@@ -74,11 +121,29 @@ impl HttpUpstreamClient {
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
             .expect("reqwest client initialization");
-        Self { http }
+        let untrusted_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+            .build()
+            .expect("untrusted reqwest client initialization");
+        Self {
+            http,
+            untrusted_http,
+        }
     }
 
     pub fn client(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    fn client_for(&self, endpoint: &ResolvedEndpoint) -> &reqwest::Client {
+        if endpoint.untrusted_custom_url {
+            &self.untrusted_http
+        } else {
+            &self.http
+        }
     }
 }
 
@@ -96,12 +161,13 @@ impl UpstreamClient for HttpUpstreamClient {
         delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
         cancel: CancellationToken,
     ) -> Result<StepCompletion, String> {
+        let client = self.client_for(&params.endpoint);
         match params.endpoint.protocol {
             UpstreamProtocol::Anthropic => {
-                anthropic::stream_anthropic_step(&self.http, params, delta_tx, cancel).await
+                anthropic::stream_anthropic_step(client, params, delta_tx, cancel).await
             }
             UpstreamProtocol::OpenAi | UpstreamProtocol::Auto => {
-                openai::stream_openai_step(&self.http, params, delta_tx, cancel).await
+                openai::stream_openai_step(client, params, delta_tx, cancel).await
             }
         }
     }
@@ -113,13 +179,14 @@ impl UpstreamClient for HttpUpstreamClient {
         max_tokens: u32,
         cancel: CancellationToken,
     ) -> Result<(String, ProUsage), String> {
+        let client = self.client_for(&endpoint);
         match endpoint.protocol {
             UpstreamProtocol::Anthropic => {
-                anthropic::generate_anthropic_text(&self.http, endpoint, prompt, max_tokens, cancel)
+                anthropic::generate_anthropic_text(client, endpoint, prompt, max_tokens, cancel)
                     .await
             }
             UpstreamProtocol::OpenAi | UpstreamProtocol::Auto => {
-                openai::generate_openai_text(&self.http, endpoint, prompt, max_tokens, cancel).await
+                openai::generate_openai_text(client, endpoint, prompt, max_tokens, cancel).await
             }
         }
     }

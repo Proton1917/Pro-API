@@ -1331,3 +1331,299 @@ async fn e2e_adaptive_dynamic_spawn_and_claim_refutation_streaming() {
     assert_eq!(saw_dynamic_subtask.load(Ordering::SeqCst), 1);
     assert_eq!(saw_graph_in_synthesis.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn claim_graph_distinguishes_opposite_math_operators_isolates_failed_tools_and_warns_on_refuted() {
+    let mut graph = ClaimGraph::default();
+    let ge = graph.propose_claim(
+        RouteId(0),
+        "For all positive reals a+b+c=3, f(a,b,c) >= 3",
+        vec![],
+        false,
+        Some("Symmetric check".to_owned()),
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    let lt = graph.propose_claim(
+        RouteId(1),
+        "For all positive reals a+b+c=3, f(a,b,c) < 3",
+        vec![],
+        false,
+        Some("Opposite claim".to_owned()),
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    assert_eq!(ge.claim_id, "C1");
+    assert_eq!(lt.claim_id, "C2");
+    assert!(!lt.deduplicated);
+    assert_eq!(graph.get("C1").unwrap().status, ClaimStatus::Unverified);
+
+    // Unicode vs ASCII operator equivalence still deduplicates onto C1
+    let unicode_ge = graph.propose_claim(
+        RouteId(2),
+        "for all positive reals a+b+c=3, f(a,b,c) ≥ 3.",
+        vec![],
+        false,
+        Some("Confirmed via AM-GM".to_owned()),
+        EvidenceTier::ModelSelf,
+        None,
+    );
+    assert_eq!(unicode_ge.claim_id, "C1");
+    assert!(unicode_ge.deduplicated);
+
+    // Coordinator isolates failed tool runs from scratchpad/verifier_ref elevation
+    let specs = vec![
+        CoordinatorRouteSpec {
+            max_steps: 3,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+        CoordinatorRouteSpec {
+            max_steps: 3,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        },
+    ];
+    let controls = ProRequestControls {
+        policy: Some(ReasoningPolicyKind::Adaptive),
+        initial_routes: Some(2),
+        max_routes: Some(4),
+        ..Default::default()
+    };
+    let mut coord = ProCoordinator::new(CoordinatorConfig::from_controls(
+        "Test verifier isolation and refuted warning.".to_owned(),
+        specs,
+        &controls,
+    ));
+    let _ = coord.poll_next_actions(0.0);
+
+    // Failed python_execute must NOT allocate py#1 or allow SandboxedCode elevation
+    let _ = coord.complete_external_tool(
+        RouteId(0),
+        Some("python_execute::bad"),
+        "python_execute",
+        "1/0",
+        "ZeroDivisionError",
+        true,
+        5.0,
+    );
+    let bogus_prop = coord.propose_claim_tool(
+        RouteId(0),
+        0,
+        "Claim backed by failed py#1",
+        vec![],
+        false,
+        None,
+        Some("py#1".to_owned()),
+        6.0,
+    );
+    assert!(bogus_prop.output.contains("C1"));
+    assert_eq!(
+        coord.claim_graph().get("C1").unwrap().status,
+        ClaimStatus::Unverified
+    );
+
+    // Successful python_execute allocates py#1 and elevates verifier_ref-only proposal (with no text evidence)
+    let ok_tool = coord.complete_external_tool(
+        RouteId(0),
+        Some("python_execute::ok"),
+        "python_execute",
+        "print(42)",
+        "42",
+        false,
+        8.0,
+    );
+    assert!(ok_tool.starts_with("[py#1]"));
+    let _ = coord.propose_claim_tool(
+        RouteId(0),
+        0,
+        "Verified numeric lemma x = 42",
+        vec![],
+        false,
+        None,
+        Some("py#1".to_owned()),
+        9.0,
+    );
+    assert_eq!(
+        coord.claim_graph().get("C2").unwrap().status,
+        ClaimStatus::Verified(EvidenceTier::SandboxedCode)
+    );
+
+    // Refuting C1 and re-proposing C1 with blocking=true warns proposer and does not re-enable blocking
+    let _ = coord.refute_claim_tool(RouteId(1), 0, "C1", "Counterexample x = -1", None, 10.0);
+    let late_dup = coord.propose_claim_tool(
+        RouteId(0),
+        0,
+        "Claim backed by failed py#1",
+        vec![],
+        true,
+        Some("Late attempt".to_owned()),
+        None,
+        12.0,
+    );
+    assert!(late_dup.output.contains("already been refuted"));
+    assert!(!coord.claim_graph().get("C1").unwrap().is_blocking);
+}
+
+#[test]
+fn adaptive_preserves_r_labels_across_4_to_5_expansion_and_protects_blocking_focus_route_from_early_quorum()
+ {
+    let specs: Vec<CoordinatorRouteSpec> = (0..4)
+        .map(|_| CoordinatorRouteSpec {
+            max_steps: 2,
+            model_label: "gpt-5.4".to_owned(),
+            communication_mode: CommunicationMode::Tools,
+        })
+        .collect();
+    let controls = ProRequestControls {
+        policy: Some(ReasoningPolicyKind::Adaptive),
+        initial_routes: Some(4),
+        max_routes: Some(8),
+        min_explore_ms: Some(5.0),
+        ..Default::default()
+    };
+    let mut coord = ProCoordinator::new(CoordinatorConfig::from_controls(
+        "Prove the 4-variable cyclic inequality.".to_owned(),
+        specs,
+        &controls,
+    ));
+
+    // Because max_routes = 8 (> 4), initial 4 routes use stable R1..R4 labels from Step 0
+    assert!(
+        coord
+            .system_prompt_for_route(RouteId(0))
+            .contains("R1, R2, R3, R4")
+    );
+    let _ = coord.poll_next_actions(0.0);
+
+    // R1 flags blocking lemma C1 -> spawns R5 without flipping R1..R4 labels
+    let prop = coord.propose_claim_tool(
+        RouteId(0),
+        0,
+        "Boundary lemma at c -> 0",
+        vec![],
+        true,
+        None,
+        None,
+        10.0,
+    );
+    assert_eq!(coord.route_count(), 5);
+    assert!(prop.actions.iter().any(|a| matches!(
+        a,
+        CoordinatorAction::SpawnRoute { route, .. } if *route == RouteId(4)
+    )));
+    let check_out = coord.resolve_tool_call(RouteId(0), 0, "check_peers", "{}");
+    if let ToolResolution::Immediate { output, .. } = check_out {
+        assert!(output.contains("Route R1"));
+        assert!(output.contains("Route R5"));
+    }
+
+    // Even if R1, R2, R3 all submit the same unverified answer after min_explore_ms,
+    // R5 (still running on unresolved blocking claim C1) must NOT be aborted by premature quorum!
+    for r in 0..3 {
+        let _ = coord.resolve_tool_call(
+            RouteId(r),
+            0,
+            "submit_candidate",
+            r#"{"answer":"Inequality holds","confidence":"medium"}"#,
+        );
+        let actions = coord.complete_route_step(RouteId(r), 0, "", 20.0 + r as f64);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, CoordinatorAction::AbortStep { .. })),
+            "active focus route R5 must not be killed by initial 3-of-4 unverified majority"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_cache_tokens_accounted_accurately_in_cost_and_sse_roundtrip() {
+    let cost = pro_api::estimate_usage_cost_usd(
+        "claude-sonnet-4-5",
+        ProUsage {
+            input_tokens: 1_500_000,
+            output_tokens: 100_000,
+            reasoning_tokens: 0,
+            cache_read_input_tokens: 800_000,
+            cache_creation_input_tokens: 500_000,
+        },
+    );
+    // Sonnet pricing: $3/1M in, $15/1M out.
+    // uncached = 200k ($0.60) + cache_read = 800k * 0.25 ($0.60) + cache_write = 500k * 1.25 ($1.875) + out = 100k ($1.50) = $4.575
+    assert!((cost - 4.575).abs() < 1e-6, "unexpected cost {cost}");
+
+    let mock_upstream = Router::new().route(
+        "/v1/messages",
+        post(|Json(body): Json<Value>| async move {
+            let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if !is_stream {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "content": [{ "type": "text", "text": "**Cache Check**\n\nVerified." }],
+                            "usage": { "input_tokens": 50, "output_tokens": 10 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+            }
+            let sse = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":1,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":500}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_upstream).await.unwrap();
+    });
+
+    let pro_cfg = ServerConfig {
+        anthropic_base_url: format!("http://{mock_addr}"),
+        anthropic_api_key: Some("test-ant-key".to_owned()),
+        ..ServerConfig::default()
+    };
+    let pro_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pro_addr = pro_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(pro_listener, build_router(AppState::from_config(pro_cfg)))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{pro_addr}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5:pro(n=1,steps=1,tools=off)",
+            "max_tokens": 1024,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Check cache accounting." }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json_resp: Value = resp.json().await.unwrap();
+    // 1 exploration call (200 uncached, 800 read, 500 write) + 1 synthesis call (200 uncached, 800 read, 500 write)
+    assert_eq!(json_resp["usage"]["input_tokens"], json!(400));
+    assert_eq!(json_resp["usage"]["cache_read_input_tokens"], json!(1600));
+    assert_eq!(
+        json_resp["usage"]["cache_creation_input_tokens"],
+        json!(1000)
+    );
+}

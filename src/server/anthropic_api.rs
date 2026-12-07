@@ -96,16 +96,42 @@ pub async fn messages_endpoint(
     });
     let req_effort = req.output_config.and_then(|o| o.effort);
 
-    let plan = match state.config.resolve_turn_plan(
-        &req.model,
-        caller_key.as_deref(),
-        Some(&headers),
-        req.pro,
-        req.temperature,
-        req.max_tokens,
-        req_effort,
-        req_thinking_budget,
-    ) {
+    let plan_res = if state.config.allow_custom_base_url {
+        let cfg = state.config.clone();
+        let model = req.model.clone();
+        let ck = caller_key.clone();
+        let hdrs = headers.clone();
+        let pro = req.pro;
+        let temp = req.temperature;
+        let max_tok = req.max_tokens;
+        tokio::task::spawn_blocking(move || {
+            cfg.resolve_turn_plan(
+                &model,
+                ck.as_deref(),
+                Some(&hdrs),
+                pro,
+                temp,
+                max_tok,
+                req_effort,
+                req_thinking_budget,
+            )
+        })
+        .await
+        .map_err(|e| format!("Plan resolution task failed: {e}"))
+        .and_then(|r| r)
+    } else {
+        state.config.resolve_turn_plan(
+            &req.model,
+            caller_key.as_deref(),
+            Some(&headers),
+            req.pro,
+            req.temperature,
+            req.max_tokens,
+            req_effort,
+            req_thinking_budget,
+        )
+    };
+    let plan = match plan_res {
         Ok(p) => p,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
@@ -162,6 +188,10 @@ pub async fn messages_endpoint(
             "text": text
         }));
 
+        let uncached_input = final_usage
+            .input_tokens
+            .saturating_sub(final_usage.cache_read_input_tokens)
+            .saturating_sub(final_usage.cache_creation_input_tokens);
         return Json(json!({
             "id": msg_id,
             "type": "message",
@@ -171,7 +201,7 @@ pub async fn messages_endpoint(
             "stop_reason": stop_reason.as_anthropic_str(),
             "stop_sequence": Value::Null,
             "usage": {
-                "input_tokens": final_usage.input_tokens,
+                "input_tokens": uncached_input,
                 "output_tokens": final_usage.output_tokens,
                 "cache_creation_input_tokens": final_usage.cache_creation_input_tokens,
                 "cache_read_input_tokens": final_usage.cache_read_input_tokens
@@ -376,6 +406,10 @@ pub async fn messages_endpoint(
                         BlockPhase::NotStarted | BlockPhase::Finished => {}
                     }
 
+                    let uncached_input = usage
+                        .input_tokens
+                        .saturating_sub(usage.cache_read_input_tokens)
+                        .saturating_sub(usage.cache_creation_input_tokens);
                     let msg_delta = json!({
                         "type": "message_delta",
                         "delta": {
@@ -383,7 +417,7 @@ pub async fn messages_endpoint(
                             "stop_sequence": Value::Null
                         },
                         "usage": {
-                            "input_tokens": usage.input_tokens,
+                            "input_tokens": uncached_input,
                             "output_tokens": usage.output_tokens,
                             "cache_creation_input_tokens": usage.cache_creation_input_tokens,
                             "cache_read_input_tokens": usage.cache_read_input_tokens

@@ -14,7 +14,7 @@ use crate::coordinator::{
 use crate::scanner::RouteId;
 use crate::tools::{
     SharedToolExecutor, SingleflightTools, canonicalize_json_str, claim_graph_builtin_tools,
-    coordinator_builtin_tools, summarize_tool_args,
+    coordinator_builtin_tools_with_naming, summarize_tool_args,
 };
 use crate::types::{
     ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role, StopReason,
@@ -492,15 +492,9 @@ async fn run_route_step(
         history.push(ProMessage::user_text(note));
     }
 
-    let (route_system_suffix, comm_enabled, claim_graph_enabled, total_routes, locale) = {
+    let route_system_suffix = {
         let coord = shared.coordinator.lock().await;
-        (
-            coord.system_prompt_for_route(route),
-            coord.communication_enabled(),
-            coord.claim_graph_enabled(),
-            coord.route_count(),
-            coord.locale(),
-        )
+        coord.system_prompt_for_route(route)
     };
     let combined_system = match outer_system
         .as_deref()
@@ -511,25 +505,10 @@ async fn run_route_step(
         None => Some(route_system_suffix),
     };
 
-    let tools: Vec<ProToolDefinition> = if route_exec.communication_mode == CommunicationMode::Draft
-    {
-        Vec::new()
+    let external_tool_defs: Vec<ProToolDefinition> = if route_exec.tools_enabled {
+        tool_executor.definitions()
     } else {
-        let mut list = if route_exec.tools_enabled {
-            tool_executor.definitions()
-        } else {
-            Vec::new()
-        };
-        list.extend(coordinator_builtin_tools(
-            total_routes,
-            comm_enabled,
-            route_exec.communication_mode == CommunicationMode::Tools,
-            locale,
-        ));
-        if claim_graph_enabled {
-            list.extend(claim_graph_builtin_tools(locale));
-        }
-        list
+        Vec::new()
     };
 
     let mut collected_text = String::new();
@@ -540,16 +519,71 @@ async fn run_route_step(
             break;
         }
 
+        let (
+            active_routes,
+            naming_bound,
+            comm_enabled,
+            claim_graph_enabled,
+            locale,
+            remaining_tokens,
+        ) = {
+            let coord = shared.coordinator.lock().await;
+            (
+                coord.route_count(),
+                coord.naming_route_bound(),
+                coord.communication_enabled(),
+                coord.claim_graph_enabled(),
+                coord.locale(),
+                coord.remaining_token_budget(),
+            )
+        };
+
+        if remaining_tokens == Some(0) {
+            break;
+        }
+
+        let tools: Vec<ProToolDefinition> =
+            if route_exec.communication_mode == CommunicationMode::Draft {
+                Vec::new()
+            } else {
+                let mut list = external_tool_defs.clone();
+                list.extend(coordinator_builtin_tools_with_naming(
+                    active_routes,
+                    naming_bound,
+                    comm_enabled,
+                    route_exec.communication_mode == CommunicationMode::Tools,
+                    locale,
+                ));
+                if claim_graph_enabled {
+                    list.extend(claim_graph_builtin_tools(locale));
+                }
+                list
+            };
+
+        let (effective_max_tokens, effective_thinking_budget) = match remaining_tokens {
+            Some(rem) if rem < u32::MAX as u64 => {
+                let rem_u32 = (rem as u32).max(64);
+                let max_tok = Some(route_exec.max_tokens.map_or(rem_u32, |m| m.min(rem_u32)));
+                let think_tok = if rem_u32 <= route_exec.thinking_budget {
+                    rem_u32.saturating_sub(256)
+                } else {
+                    route_exec.thinking_budget
+                };
+                (max_tok, Some(think_tok))
+            }
+            _ => (route_exec.max_tokens, Some(route_exec.thinking_budget)),
+        };
+
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<UpstreamDelta>();
         let call_params = ModelCallParams {
             endpoint: route_exec.endpoint.clone(),
             system: combined_system.clone(),
             messages: history.clone(),
-            tools: tools.clone(),
+            tools,
             temperature: route_exec.temperature,
-            max_tokens: route_exec.max_tokens,
+            max_tokens: effective_max_tokens,
             reasoning_effort: route_exec.reasoning_effort.clone(),
-            anthropic_thinking_budget: Some(route_exec.thinking_budget),
+            anthropic_thinking_budget: effective_thinking_budget,
         };
 
         let upstream_c = Arc::clone(&upstream);
@@ -561,6 +595,9 @@ async fn run_route_step(
         });
 
         let mut reasoning_buf = String::new();
+        let mut turn_text = String::new();
+        let mut turn_streamed_chars: usize = 0;
+        let mut live_usage = ProUsage::default();
         let mut flush_tick = tokio::time::interval(Duration::from_millis(REASONING_BATCH_MS));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _ = flush_tick.tick().await;
@@ -570,32 +607,46 @@ async fn run_route_step(
                 res = &mut call_handle => {
                     while let Ok(d) = delta_rx.try_recv() {
                         match d {
-                            UpstreamDelta::Reasoning(r) if route_exec.communication_mode != CommunicationMode::Draft => {
-                                reasoning_buf.push_str(&r);
-                            }
-                            UpstreamDelta::Text(t) if route_exec.communication_mode == CommunicationMode::Draft => {
-                                reasoning_buf.push_str(&t);
+                            UpstreamDelta::Reasoning(r) => {
+                                turn_streamed_chars += r.chars().count();
+                                if route_exec.communication_mode != CommunicationMode::Draft {
+                                    reasoning_buf.push_str(&r);
+                                }
                             }
                             UpstreamDelta::Text(t) => {
-                                collected_text.push_str(&t);
+                                turn_streamed_chars += t.chars().count();
+                                if route_exec.communication_mode == CommunicationMode::Draft {
+                                    reasoning_buf.push_str(&t);
+                                } else {
+                                    turn_text.push_str(&t);
+                                }
                             }
-                            _ => {}
+                            UpstreamDelta::Usage(u) => {
+                                live_usage = u;
+                            }
                         }
                     }
                     break res;
                 }
                 Some(d) = delta_rx.recv() => {
                     match d {
-                        UpstreamDelta::Reasoning(r) if route_exec.communication_mode != CommunicationMode::Draft => {
-                            reasoning_buf.push_str(&r);
-                        }
-                        UpstreamDelta::Text(t) if route_exec.communication_mode == CommunicationMode::Draft => {
-                            reasoning_buf.push_str(&t);
+                        UpstreamDelta::Reasoning(r) => {
+                            turn_streamed_chars += r.chars().count();
+                            if route_exec.communication_mode != CommunicationMode::Draft {
+                                reasoning_buf.push_str(&r);
+                            }
                         }
                         UpstreamDelta::Text(t) => {
-                            collected_text.push_str(&t);
+                            turn_streamed_chars += t.chars().count();
+                            if route_exec.communication_mode == CommunicationMode::Draft {
+                                reasoning_buf.push_str(&t);
+                            } else {
+                                turn_text.push_str(&t);
+                            }
                         }
-                        _ => {}
+                        UpstreamDelta::Usage(u) => {
+                            live_usage = u;
+                        }
                     }
                     if reasoning_buf.len() >= REASONING_BATCH_CHARS {
                         flush_reasoning_buffer(route, step_index, &mut reasoning_buf, &shared, &runtime_tx).await;
@@ -614,14 +665,46 @@ async fn run_route_step(
         let completion = match step_res {
             Ok(Ok(comp)) => comp,
             Ok(Err(e)) => {
+                if live_usage != ProUsage::default() || turn_streamed_chars > 0 {
+                    if live_usage.output_tokens == 0 && turn_streamed_chars > 0 {
+                        live_usage.output_tokens = (turn_streamed_chars as u64).div_ceil(4);
+                    }
+                    shared
+                        .add_usage(
+                            &route_exec.endpoint.wire_model,
+                            live_usage,
+                            &event_tx,
+                            &runtime_tx,
+                        )
+                        .await;
+                }
                 step_error = Some(e);
                 break;
             }
             Err(join_err) => {
+                if live_usage != ProUsage::default() || turn_streamed_chars > 0 {
+                    if live_usage.output_tokens == 0 && turn_streamed_chars > 0 {
+                        live_usage.output_tokens = (turn_streamed_chars as u64).div_ceil(4);
+                    }
+                    shared
+                        .add_usage(
+                            &route_exec.endpoint.wire_model,
+                            live_usage,
+                            &event_tx,
+                            &runtime_tx,
+                        )
+                        .await;
+                }
                 step_error = Some(format!("Route task join error: {join_err}"));
                 break;
             }
         };
+
+        if !turn_text.trim().is_empty() {
+            collected_text = turn_text;
+        } else if !completion.final_text.trim().is_empty() {
+            collected_text = completion.final_text.clone();
+        }
 
         shared
             .add_usage(
@@ -978,52 +1061,76 @@ async fn execute_route_tool_calls(
 
                     tokio::select! {
                         _ = step_cancel.cancelled() => {
+                            shared
+                                .coordinator
+                                .lock()
+                                .await
+                                .release_inflight_tool(route, None, false);
                             if let Some(ref key) = dedup_key {
                                 shared.singleflight.release_waiter(key).await;
                             }
                             if flight_tok.is_cancelled() {
                                 handle.abort();
-                                shared.coordinator.lock().await.release_inflight_tool(
-                                    route,
-                                    dedup_key.as_deref(),
-                                    true,
-                                );
                                 if let Some(ref key) = dedup_key {
+                                    shared
+                                        .coordinator
+                                        .lock()
+                                        .await
+                                        .clear_inflight_dedup_slot(key);
                                     shared.singleflight.finish_leader(key).await;
                                 }
                             } else {
-                                // Another route is still waiting on this flight — let it finish in background!
+                                // Another route is still waiting on this flight — let it finish in background without touching the cancelled leader's active_external_tools!
                                 let shared_bg = Arc::clone(shared);
                                 let key_bg = dedup_key.clone().unwrap();
                                 let tx_bg = broadcast_tx.clone();
                                 let name_bg = call.name.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(r) = handle.await {
-                                        let now = shared_bg.now_ms();
-                                        let published = match r {
-                                            Ok(raw) => Ok(shared_bg.coordinator.lock().await.complete_external_tool(
-                                                route,
-                                                Some(&key_bg),
-                                                &name_bg,
-                                                &args_preview,
-                                                &raw,
-                                                false,
-                                                now,
-                                            )),
-                                            Err(e) => {
-                                                let _ = shared_bg.coordinator.lock().await.complete_external_tool(
+                                    match handle.await {
+                                        Ok(Ok(raw)) => {
+                                            let now = shared_bg.now_ms();
+                                            let published = shared_bg
+                                                .coordinator
+                                                .lock()
+                                                .await
+                                                .complete_background_singleflight_tool(
                                                     route,
-                                                    Some(&key_bg),
+                                                    &key_bg,
+                                                    &name_bg,
+                                                    &args_preview,
+                                                    &raw,
+                                                    false,
+                                                    now,
+                                                );
+                                            let _ = tx_bg.send(Some(Ok(published)));
+                                        }
+                                        Ok(Err(e)) => {
+                                            let now = shared_bg.now_ms();
+                                            let _ = shared_bg
+                                                .coordinator
+                                                .lock()
+                                                .await
+                                                .complete_background_singleflight_tool(
+                                                    route,
+                                                    &key_bg,
                                                     &name_bg,
                                                     &args_preview,
                                                     &e,
                                                     true,
                                                     now,
                                                 );
-                                                Err(e)
-                                            }
-                                        };
-                                        let _ = tx_bg.send(Some(published));
+                                            let _ = tx_bg.send(Some(Err(e)));
+                                        }
+                                        Err(join_err) => {
+                                            shared_bg
+                                                .coordinator
+                                                .lock()
+                                                .await
+                                                .clear_inflight_dedup_slot(&key_bg);
+                                            let _ = tx_bg.send(Some(Err(format!(
+                                                "Tool task aborted: {join_err}"
+                                            ))));
+                                        }
                                     }
                                     shared_bg.singleflight.finish_leader(&key_bg).await;
                                 });

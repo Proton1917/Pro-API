@@ -135,16 +135,42 @@ pub async fn chat_completions(
     };
 
     let max_tokens = req.max_completion_tokens.or(req.max_tokens);
-    let plan = match state.config.resolve_turn_plan(
-        &req.model,
-        caller_key.as_deref(),
-        Some(&headers),
-        req.pro,
-        req.temperature,
-        max_tokens,
-        req.reasoning_effort,
-        None,
-    ) {
+    let plan_res = if state.config.allow_custom_base_url {
+        let cfg = state.config.clone();
+        let model = req.model.clone();
+        let ck = caller_key.clone();
+        let hdrs = headers.clone();
+        let pro = req.pro;
+        let temp = req.temperature;
+        let effort = req.reasoning_effort;
+        tokio::task::spawn_blocking(move || {
+            cfg.resolve_turn_plan(
+                &model,
+                ck.as_deref(),
+                Some(&hdrs),
+                pro,
+                temp,
+                max_tokens,
+                effort,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| format!("Plan resolution task failed: {e}"))
+        .and_then(|r| r)
+    } else {
+        state.config.resolve_turn_plan(
+            &req.model,
+            caller_key.as_deref(),
+            Some(&headers),
+            req.pro,
+            req.temperature,
+            max_tokens,
+            req.reasoning_effort,
+            None,
+        )
+    };
+    let plan = match plan_res {
         Ok(p) => p,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"),
     };

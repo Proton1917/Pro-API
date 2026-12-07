@@ -4,11 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{ProToolDefinition, PromptLocale};
+
+pub const MAX_PYTHON_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
@@ -91,7 +94,7 @@ impl ToolExecutor for PythonToolExecutor {
             .and_then(Value::as_str)
             .ok_or_else(|| "Missing 'code' string parameter".to_owned())?;
 
-        let child = Command::new(&self.python_bin)
+        let mut child = Command::new(&self.python_bin)
             .arg("-I")
             .arg("-c")
             .arg(code)
@@ -101,16 +104,27 @@ impl ToolExecutor for PythonToolExecutor {
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {e}", self.python_bin))?;
 
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
         let wait_fut = async {
-            let out = child
-                .wait_with_output()
-                .await
-                .map_err(|e| format!("Python process failed: {e}"))?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc), status_res) = tokio::join!(
+                read_capped_pipe(stdout_pipe, MAX_PYTHON_OUTPUT_BYTES),
+                read_capped_pipe(stderr_pipe, MAX_PYTHON_OUTPUT_BYTES),
+                child.wait()
+            );
+            let status = status_res.map_err(|e| format!("Python process failed: {e}"))?;
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let mut combined = String::new();
             if !stdout.trim().is_empty() {
                 combined.push_str(stdout.trim());
+            }
+            if stdout_trunc {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str("...[stdout truncated at 64 KiB]");
             }
             if !stderr.trim().is_empty() {
                 if !combined.is_empty() {
@@ -118,9 +132,15 @@ impl ToolExecutor for PythonToolExecutor {
                 }
                 combined.push_str(stderr.trim());
             }
-            if !out.status.success() {
+            if stderr_trunc {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str("...[stderr truncated at 64 KiB]");
+            }
+            if !status.success() {
                 return Err(if combined.is_empty() {
-                    format!("Python exited with status {}", out.status)
+                    format!("Python exited with status {status}")
                 } else {
                     combined
                 });
@@ -254,18 +274,54 @@ pub fn summarize_tool_args(args: &Value) -> String {
     stable_stringify(args).chars().take(80).collect()
 }
 
+async fn read_capped_pipe<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    let Some(reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut limited = reader.take((cap + 1) as u64);
+    let _ = limited.read_to_end(&mut buf).await;
+    let truncated = buf.len() > cap;
+    if truncated {
+        buf.truncate(cap);
+        let mut rest = limited.into_inner();
+        let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+    }
+    (buf, truncated)
+}
+
 pub fn coordinator_builtin_tools(
     total_routes: usize,
     communication_enabled: bool,
     tools_comm_mode: bool,
     locale: PromptLocale,
 ) -> Vec<ProToolDefinition> {
+    coordinator_builtin_tools_with_naming(
+        total_routes,
+        total_routes,
+        communication_enabled,
+        tools_comm_mode,
+        locale,
+    )
+}
+
+pub fn coordinator_builtin_tools_with_naming(
+    active_routes: usize,
+    naming_bound: usize,
+    communication_enabled: bool,
+    tools_comm_mode: bool,
+    locale: PromptLocale,
+) -> Vec<ProToolDefinition> {
     let mut defs = Vec::new();
-    let route_labels: Vec<String> = (0..total_routes)
-        .map(|i| crate::scanner::RouteId(i).label(total_routes))
+    let effective_naming = naming_bound.max(active_routes);
+    let route_labels: Vec<String> = (0..active_routes)
+        .map(|i| crate::scanner::RouteId(i).label(effective_naming))
         .collect();
 
-    if communication_enabled && total_routes > 1 {
+    if communication_enabled && effective_naming > 1 {
         let (check_desc, route_param_desc) = match locale {
             PromptLocale::Zh => (
                 "查看各路公共近况栏、读取本路收件箱中的同伴消息，并查看共享工具验算结果。",
