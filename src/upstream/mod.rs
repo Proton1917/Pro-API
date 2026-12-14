@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ResolvedEndpoint, is_blocked_ip};
 use crate::types::{
-    ContentBlock, ProMessage, ProToolDefinition, ProUsage, StopReason, UpstreamProtocol,
+    ClientToolChoice, ContentBlock, ProMessage, ProToolDefinition, ProUsage, StopReason,
+    ToolCallDelta, UpstreamProtocol,
 };
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,7 @@ pub struct ModelCallParams {
 pub enum UpstreamDelta {
     Reasoning(String),
     Text(String),
+    ToolCallDelta(ToolCallDelta),
     Usage(ProUsage),
 }
 
@@ -49,6 +51,42 @@ pub struct ToolCallItem {
     pub arguments_json: String,
 }
 
+#[derive(Default)]
+pub(crate) struct ToolCallBuilder {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl ToolCallBuilder {
+    pub fn push(&mut self, delta: &ToolCallDelta) {
+        if let Some(id) = &delta.id {
+            self.id = Some(id.clone());
+        }
+        if let Some(name) = &delta.name {
+            self.name.push_str(name);
+        }
+        self.arguments.push_str(&delta.arguments);
+    }
+
+    pub fn finish(self) -> Option<ToolCallItem> {
+        if self.name.is_empty() {
+            return None;
+        }
+        Some(ToolCallItem {
+            id: self
+                .id
+                .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple())),
+            name: self.name,
+            arguments_json: if self.arguments.is_empty() {
+                "{}".to_owned()
+            } else {
+                self.arguments
+            },
+        })
+    }
+}
+
 #[async_trait]
 pub trait UpstreamClient: Send + Sync {
     async fn stream_step(
@@ -57,6 +95,23 @@ pub trait UpstreamClient: Send + Sync {
         delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
         cancel: CancellationToken,
     ) -> Result<StepCompletion, String>;
+
+    async fn stream_synthesis(
+        &self,
+        params: ModelCallParams,
+        tool_choice: ClientToolChoice,
+        delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
+        cancel: CancellationToken,
+    ) -> Result<StepCompletion, String> {
+        match tool_choice {
+            ClientToolChoice::Auto | ClientToolChoice::None => {
+                self.stream_step(params, delta_tx, cancel).await
+            }
+            ClientToolChoice::Required | ClientToolChoice::Function(_) => {
+                Err("This upstream does not support forced client tool choice.".to_owned())
+            }
+        }
+    }
 
     async fn generate_text(
         &self,
@@ -168,6 +223,38 @@ impl UpstreamClient for HttpUpstreamClient {
             }
             UpstreamProtocol::OpenAi | UpstreamProtocol::Auto => {
                 openai::stream_openai_step(client, params, delta_tx, cancel).await
+            }
+        }
+    }
+
+    async fn stream_synthesis(
+        &self,
+        params: ModelCallParams,
+        tool_choice: ClientToolChoice,
+        delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
+        cancel: CancellationToken,
+    ) -> Result<StepCompletion, String> {
+        let client = self.client_for(&params.endpoint);
+        match params.endpoint.protocol {
+            UpstreamProtocol::Anthropic => {
+                anthropic::stream_anthropic_step_with_choice(
+                    client,
+                    params,
+                    tool_choice,
+                    delta_tx,
+                    cancel,
+                )
+                .await
+            }
+            UpstreamProtocol::OpenAi | UpstreamProtocol::Auto => {
+                openai::stream_openai_step_with_choice(
+                    client,
+                    params,
+                    tool_choice,
+                    delta_tx,
+                    cancel,
+                )
+                .await
             }
         }
     }

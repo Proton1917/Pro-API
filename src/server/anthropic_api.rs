@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt::Write;
 
 use axum::{
     Json,
@@ -14,11 +16,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::coordinator::ProRequestControls;
-use crate::engine::{ProTurnInput, spawn_pro_turn};
+use crate::engine::{ProTurnInput, ProTurnOptions, spawn_pro_turn_with_options};
 use crate::server::{
     AppState, CancelOnDrop, SSE_KEEPALIVE_INTERVAL, extract_caller_key, verify_server_auth,
 };
-use crate::types::{ContentBlock, ProMessage, ProStreamEvent, ProUsage, Role, StopReason};
+use crate::types::{
+    ClientToolChoice, ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role,
+    StopReason, ToolCallDelta,
+};
+use crate::upstream::ToolCallBuilder;
 
 #[derive(Deserialize)]
 pub struct AnthropicMessagesRequest {
@@ -36,9 +42,38 @@ pub struct AnthropicMessagesRequest {
     pub thinking: Option<AnthropicThinkingParam>,
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
+    #[serde(default)]
+    pub tools: Vec<AnthropicTool>,
+    pub tool_choice: Option<Value>,
     /// Pro orchestration controls: parallelism, max_steps, tools_enabled, models, routes, etc.
     #[serde(default)]
     pub pro: Option<ProRequestControls>,
+}
+
+#[derive(Deserialize)]
+pub struct AnthropicTool {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    name: String,
+    description: Option<String>,
+    input_schema: Value,
+}
+
+fn parse_tool_choice(value: Option<&Value>) -> Result<ClientToolChoice, String> {
+    let Some(value) = value else {
+        return Ok(ClientToolChoice::Auto);
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("auto") => Ok(ClientToolChoice::Auto),
+        Some("none") => Ok(ClientToolChoice::None),
+        Some("any") => Ok(ClientToolChoice::Required),
+        Some("tool") => value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| ClientToolChoice::Function(name.to_owned()))
+            .ok_or_else(|| "Expected tool_choice.name.".to_owned()),
+        _ => Err("Expected auto, none, any, or a named tool for tool_choice.".to_owned()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,6 +120,31 @@ pub async fn messages_endpoint(
     let messages = match parse_anthropic_messages(&req.messages) {
         Ok(m) => m,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    let client_tools = match req
+        .tools
+        .into_iter()
+        .map(|tool| {
+            if let Some(kind) = tool.kind.filter(|kind| kind != "custom") {
+                return Err(format!("Unsupported client tool type '{kind}'."));
+            }
+            Ok(ProToolDefinition {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.input_schema,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(tools) => tools,
+        Err(err) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err),
+    };
+    let client_tool_choice = match parse_tool_choice(req.tool_choice.as_ref()).and_then(|choice| {
+        choice.validate(&client_tools)?;
+        Ok(choice)
+    }) {
+        Ok(choice) => choice,
+        Err(err) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err),
     };
 
     let req_thinking_budget = req.thinking.as_ref().and_then(|t| {
@@ -141,25 +201,38 @@ pub async fn messages_endpoint(
     let msg_id = format!("msg_pro_{}", Uuid::new_v4().simple());
 
     let cancel = CancellationToken::new();
-    let mut rx = spawn_pro_turn(ProTurnInput {
-        plan,
-        system,
-        initial_messages: messages,
-        upstream: state.upstream.clone(),
-        tool_executor: state.tool_executor.clone(),
-        cancel: cancel.clone(),
-    });
+    let mut rx = spawn_pro_turn_with_options(
+        ProTurnInput {
+            plan,
+            system,
+            initial_messages: messages,
+            upstream: state.upstream.clone(),
+            tool_executor: state.tool_executor.clone(),
+            cancel: cancel.clone(),
+        },
+        ProTurnOptions {
+            client_tools,
+            client_tool_choice,
+            ..ProTurnOptions::default()
+        },
+    );
 
     if !is_stream {
         let mut thinking = String::new();
         let mut text = String::new();
+        let mut tool_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
         let mut final_usage = ProUsage::default();
         let mut stop_reason = StopReason::EndTurn;
 
         while let Some(ev) = rx.recv().await {
             match ev {
-                ProStreamEvent::SummaryDelta(d) => thinking.push_str(&d),
+                ProStreamEvent::SummaryDelta(d) | ProStreamEvent::SynthesisReasoningDelta(d) => {
+                    thinking.push_str(&d)
+                }
                 ProStreamEvent::AnswerDelta(d) => text.push_str(&d),
+                ProStreamEvent::ToolCallDelta(delta) => {
+                    tool_calls.entry(delta.index).or_default().push(&delta)
+                }
                 ProStreamEvent::Usage(u) => final_usage = u,
                 ProStreamEvent::Done {
                     stop_reason: sr,
@@ -183,10 +256,30 @@ pub async fn messages_endpoint(
                 "signature": ""
             }));
         }
-        content_blocks.push(json!({
-            "type": "text",
-            "text": text
-        }));
+        if !text.is_empty() || tool_calls.is_empty() {
+            content_blocks.push(json!({ "type": "text", "text": text }));
+        }
+        for call in tool_calls.into_values().filter_map(ToolCallBuilder::finish) {
+            let input = match serde_json::from_str::<serde_json::Map<String, Value>>(
+                &call.arguments_json,
+            ) {
+                Ok(input) => input,
+                Err(_) if stop_reason == StopReason::MaxTokens => continue,
+                Err(err) => {
+                    return anthropic_error(
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        format!("Invalid JSON arguments for '{}': {err}", call.name),
+                    );
+                }
+            };
+            content_blocks.push(json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": call.name,
+                "input": input
+            }));
+        }
 
         let uncached_input = final_usage
             .input_tokens
@@ -210,20 +303,12 @@ pub async fn messages_endpoint(
         .into_response();
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BlockPhase {
-        NotStarted,
-        ThinkingOpen { index: usize },
-        TextOpen { index: usize },
-        Finished,
-    }
-
     struct AnthropicSseState {
         rx: tokio::sync::mpsc::UnboundedReceiver<ProStreamEvent>,
         _guard: CancelOnDrop,
         sent_message_start: bool,
-        phase: BlockPhase,
-        next_block_index: usize,
+        finished: bool,
+        blocks: AnthropicBlockStream,
         msg_id: String,
         model: String,
     }
@@ -232,14 +317,14 @@ pub async fn messages_endpoint(
         rx,
         _guard: CancelOnDrop(cancel),
         sent_message_start: false,
-        phase: BlockPhase::NotStarted,
-        next_block_index: 0,
+        finished: false,
+        blocks: AnthropicBlockStream::default(),
         msg_id,
         model: response_model,
     };
 
     let sse_stream = futures_util::stream::unfold(init_state, |mut st| async move {
-        if st.phase == BlockPhase::Finished {
+        if st.finished {
             return None;
         }
         if !st.sent_message_start {
@@ -270,141 +355,9 @@ pub async fn messages_endpoint(
                 Err(_) => {
                     return Some((Ok(Bytes::from_static(b": keep-alive\n\n")), st));
                 }
-                Ok(Some(ProStreamEvent::SummaryDelta(delta))) => {
-                    let mut payload = String::new();
-                    let idx = match st.phase {
-                        BlockPhase::ThinkingOpen { index } => index,
-                        BlockPhase::NotStarted => {
-                            let idx = st.next_block_index;
-                            st.next_block_index += 1;
-                            st.phase = BlockPhase::ThinkingOpen { index: idx };
-                            let blk_start = json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": {
-                                    "type": "thinking",
-                                    "thinking": ""
-                                }
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_start\ndata: {blk_start}\n\n"
-                            ));
-                            idx
-                        }
-                        BlockPhase::TextOpen { .. } | BlockPhase::Finished => continue,
-                    };
-
-                    let blk_delta = json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "thinking_delta",
-                            "thinking": delta
-                        }
-                    });
-                    payload.push_str(&format!(
-                        "event: content_block_delta\ndata: {blk_delta}\n\n"
-                    ));
-                    return Some((Ok(Bytes::from(payload)), st));
-                }
-                Ok(Some(ProStreamEvent::AnswerDelta(delta))) => {
-                    let mut payload = String::new();
-                    let idx = match st.phase {
-                        BlockPhase::TextOpen { index } => index,
-                        BlockPhase::ThinkingOpen { index: think_idx } => {
-                            let sig_ev = json!({
-                                "type": "content_block_delta",
-                                "index": think_idx,
-                                "delta": {
-                                    "type": "signature_delta",
-                                    "signature": ""
-                                }
-                            });
-                            let stop_ev = json!({
-                                "type": "content_block_stop",
-                                "index": think_idx
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_delta\ndata: {sig_ev}\n\nevent: content_block_stop\ndata: {stop_ev}\n\n"
-                            ));
-                            let text_idx = st.next_block_index;
-                            st.next_block_index += 1;
-                            st.phase = BlockPhase::TextOpen { index: text_idx };
-                            let start_ev = json!({
-                                "type": "content_block_start",
-                                "index": text_idx,
-                                "content_block": {
-                                    "type": "text",
-                                    "text": ""
-                                }
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_start\ndata: {start_ev}\n\n"
-                            ));
-                            text_idx
-                        }
-                        BlockPhase::NotStarted => {
-                            let text_idx = st.next_block_index;
-                            st.next_block_index += 1;
-                            st.phase = BlockPhase::TextOpen { index: text_idx };
-                            let start_ev = json!({
-                                "type": "content_block_start",
-                                "index": text_idx,
-                                "content_block": {
-                                    "type": "text",
-                                    "text": ""
-                                }
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_start\ndata: {start_ev}\n\n"
-                            ));
-                            text_idx
-                        }
-                        BlockPhase::Finished => continue,
-                    };
-
-                    let blk_delta = json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {
-                            "type": "text_delta",
-                            "text": delta
-                        }
-                    });
-                    payload.push_str(&format!(
-                        "event: content_block_delta\ndata: {blk_delta}\n\n"
-                    ));
-                    return Some((Ok(Bytes::from(payload)), st));
-                }
-                Ok(Some(ProStreamEvent::Usage(_))) => continue,
                 Ok(Some(ProStreamEvent::Done { stop_reason, usage })) => {
                     let mut payload = String::new();
-                    match st.phase {
-                        BlockPhase::ThinkingOpen { index } => {
-                            let sig_ev = json!({
-                                "type": "content_block_delta",
-                                "index": index,
-                                "delta": { "type": "signature_delta", "signature": "" }
-                            });
-                            let stop_ev = json!({
-                                "type": "content_block_stop",
-                                "index": index
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_delta\ndata: {sig_ev}\n\nevent: content_block_stop\ndata: {stop_ev}\n\n"
-                            ));
-                        }
-                        BlockPhase::TextOpen { index } => {
-                            let stop_ev = json!({
-                                "type": "content_block_stop",
-                                "index": index
-                            });
-                            payload.push_str(&format!(
-                                "event: content_block_stop\ndata: {stop_ev}\n\n"
-                            ));
-                        }
-                        BlockPhase::NotStarted | BlockPhase::Finished => {}
-                    }
+                    st.blocks.finish(&mut payload);
 
                     let uncached_input = usage
                         .input_tokens
@@ -427,7 +380,7 @@ pub async fn messages_endpoint(
                     payload.push_str(&format!(
                         "event: message_delta\ndata: {msg_delta}\n\nevent: message_stop\ndata: {msg_stop}\n\n"
                     ));
-                    st.phase = BlockPhase::Finished;
+                    st.finished = true;
                     return Some((Ok(Bytes::from(payload)), st));
                 }
                 Ok(Some(ProStreamEvent::Error(err))) => {
@@ -439,13 +392,20 @@ pub async fn messages_endpoint(
                         }
                     });
                     let payload = format!("event: error\ndata: {err_ev}\n\n");
-                    st.phase = BlockPhase::Finished;
+                    st.finished = true;
                     return Some((Ok(Bytes::from(payload)), st));
+                }
+                Ok(Some(event)) => {
+                    let mut payload = String::new();
+                    st.blocks.push(event, &mut payload);
+                    if !payload.is_empty() {
+                        return Some((Ok(Bytes::from(payload)), st));
+                    }
                 }
                 Ok(None) => {
                     let msg_stop = json!({ "type": "message_stop" });
                     let payload = format!("event: message_stop\ndata: {msg_stop}\n\n");
-                    st.phase = BlockPhase::Finished;
+                    st.finished = true;
                     return Some((Ok(Bytes::from(payload)), st));
                 }
             }
@@ -479,6 +439,180 @@ fn extract_anthropic_system(sys: Option<&Value>) -> Option<String> {
             (!joined.trim().is_empty()).then_some(joined)
         }
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Thinking,
+    Text,
+    Tool(usize),
+}
+
+#[derive(Default)]
+struct AnthropicBlockStream {
+    open: Option<(usize, BlockKind)>,
+    next_index: usize,
+    pending_tools: BTreeMap<usize, ToolCallBuilder>,
+    trailing_text: String,
+}
+
+impl AnthropicBlockStream {
+    fn push(&mut self, event: ProStreamEvent, out: &mut String) {
+        match event {
+            ProStreamEvent::SummaryDelta(text) | ProStreamEvent::SynthesisReasoningDelta(text) => {
+                if self
+                    .open
+                    .is_none_or(|(_, kind)| kind == BlockKind::Thinking)
+                {
+                    let index = self.open(
+                        BlockKind::Thinking,
+                        json!({ "type": "thinking", "thinking": "" }),
+                        out,
+                    );
+                    append_block_delta(
+                        out,
+                        index,
+                        json!({ "type": "thinking_delta", "thinking": text }),
+                    );
+                }
+            }
+            ProStreamEvent::AnswerDelta(text) => {
+                if matches!(self.open, Some((_, BlockKind::Tool(_)))) {
+                    self.trailing_text.push_str(&text);
+                } else {
+                    self.push_text(&text, out);
+                }
+            }
+            ProStreamEvent::ToolCallDelta(delta) => self.push_tool(delta, out),
+            _ => {}
+        }
+    }
+
+    fn push_text(&mut self, text: &str, out: &mut String) {
+        let index = self.open(BlockKind::Text, json!({"type": "text", "text": ""}), out);
+        append_block_delta(out, index, json!({ "type": "text_delta", "text": text }));
+    }
+
+    fn push_tool(&mut self, delta: ToolCallDelta, out: &mut String) {
+        if let Some((index, BlockKind::Tool(call_index))) = self.open
+            && call_index == delta.index
+        {
+            append_tool_arguments(out, index, &delta.arguments);
+            return;
+        }
+
+        self.pending_tools
+            .entry(delta.index)
+            .or_default()
+            .push(&delta);
+        if matches!(self.open, Some((_, BlockKind::Tool(_)))) {
+            // Anthropic 依次完成每个内容块，交错的工具调用等待当前块结束。
+            return;
+        }
+        if let Some((&index, call)) = self.pending_tools.first_key_value()
+            && call.id.is_some()
+            && !call.name.is_empty()
+            && !call.arguments.is_empty()
+            && let Some(call) = self.pending_tools.remove(&index)
+        {
+            self.open_tool(index, call, out);
+        }
+    }
+
+    fn open_tool(&mut self, call_index: usize, call: ToolCallBuilder, out: &mut String) {
+        if let Some(id) = call.id
+            && !call.name.is_empty()
+        {
+            let index = self.open(
+                BlockKind::Tool(call_index),
+                json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": call.name,
+                    "input": {}
+                }),
+                out,
+            );
+            append_tool_arguments(out, index, &call.arguments);
+        }
+    }
+
+    fn open(&mut self, kind: BlockKind, block: Value, out: &mut String) -> usize {
+        if let Some((index, current)) = self.open
+            && kind == current
+        {
+            return index;
+        }
+        self.close(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.open = Some((index, kind));
+        write_sse(
+            out,
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": block
+            }),
+        );
+        index
+    }
+
+    fn close(&mut self, out: &mut String) {
+        if let Some((index, kind)) = self.open.take() {
+            if kind == BlockKind::Thinking {
+                append_block_delta(
+                    out,
+                    index,
+                    json!({ "type": "signature_delta", "signature": "" }),
+                );
+            }
+            write_sse(
+                out,
+                "content_block_stop",
+                json!({ "type": "content_block_stop", "index": index }),
+            );
+        }
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        self.close(out);
+        for (index, call) in std::mem::take(&mut self.pending_tools) {
+            self.open_tool(index, call, out);
+        }
+        let text = std::mem::take(&mut self.trailing_text);
+        if !text.is_empty() {
+            self.push_text(&text, out);
+        }
+        self.close(out);
+    }
+}
+
+fn write_sse(out: &mut String, event: &str, body: Value) {
+    let _ = write!(out, "event: {event}\ndata: {body}\n\n");
+}
+
+fn append_block_delta(out: &mut String, index: usize, delta: Value) {
+    write_sse(
+        out,
+        "content_block_delta",
+        json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": delta
+        }),
+    );
+}
+
+fn append_tool_arguments(out: &mut String, index: usize, arguments: &str) {
+    if !arguments.is_empty() {
+        append_block_delta(
+            out,
+            index,
+            json!({ "type": "input_json_delta", "partial_json": arguments }),
+        );
     }
 }
 

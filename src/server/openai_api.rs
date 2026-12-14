@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,11 +16,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::coordinator::ProRequestControls;
-use crate::engine::{ProTurnInput, spawn_pro_turn};
+use crate::engine::{ProTurnInput, ProTurnOptions, spawn_pro_turn_with_options};
 use crate::server::{
     AppState, CancelOnDrop, SSE_KEEPALIVE_INTERVAL, extract_caller_key, verify_server_auth,
 };
-use crate::types::{ContentBlock, ProMessage, ProStreamEvent, ProUsage, Role, StopReason};
+use crate::types::{
+    ClientToolChoice, ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role,
+    StopReason,
+};
+use crate::upstream::ToolCallBuilder;
 
 #[derive(Deserialize)]
 pub struct OpenAiChatRequest {
@@ -37,9 +42,37 @@ pub struct OpenAiChatRequest {
     pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<OpenAiTool>,
+    pub tool_choice: Option<Value>,
     /// Pro orchestration controls: parallelism, max_steps, tools_enabled, models, routes, etc.
     #[serde(default)]
     pub pro: Option<ProRequestControls>,
+}
+
+#[derive(Deserialize)]
+pub struct OpenAiTool {
+    #[serde(rename = "type")]
+    kind: String,
+    function: ProToolDefinition,
+}
+
+fn parse_tool_choice(value: Option<&Value>) -> Result<ClientToolChoice, String> {
+    match value {
+        None => Ok(ClientToolChoice::Auto),
+        Some(Value::String(choice)) if choice == "auto" => Ok(ClientToolChoice::Auto),
+        Some(Value::String(choice)) if choice == "none" => Ok(ClientToolChoice::None),
+        Some(Value::String(choice)) if choice == "required" => Ok(ClientToolChoice::Required),
+        Some(value) if value.get("type").and_then(Value::as_str) == Some("function") => value
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .map(|name| ClientToolChoice::Function(name.to_owned()))
+            .ok_or_else(|| "Expected tool_choice.function.name.".to_owned()),
+        Some(_) => {
+            Err("Expected auto, none, required, or a named function for tool_choice.".to_owned())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +166,28 @@ pub async fn chat_completions(
         Ok(v) => v,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"),
     };
+    let client_tools = match req
+        .tools
+        .into_iter()
+        .map(|tool| {
+            if tool.kind == "function" {
+                Ok(tool.function)
+            } else {
+                Err(format!("Unsupported client tool type '{}'.", tool.kind))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(tools) => tools,
+        Err(err) => return openai_error(StatusCode::BAD_REQUEST, err, "invalid_request_error"),
+    };
+    let client_tool_choice = match parse_tool_choice(req.tool_choice.as_ref()).and_then(|choice| {
+        choice.validate(&client_tools)?;
+        Ok(choice)
+    }) {
+        Ok(choice) => choice,
+        Err(err) => return openai_error(StatusCode::BAD_REQUEST, err, "invalid_request_error"),
+    };
 
     let max_tokens = req.max_completion_tokens.or(req.max_tokens);
     let plan_res = if state.config.allow_custom_base_url {
@@ -183,14 +238,21 @@ pub async fn chat_completions(
         .unwrap_or(true);
 
     let cancel = CancellationToken::new();
-    let mut rx = spawn_pro_turn(ProTurnInput {
-        plan,
-        system,
-        initial_messages: messages,
-        upstream: state.upstream.clone(),
-        tool_executor: state.tool_executor.clone(),
-        cancel: cancel.clone(),
-    });
+    let mut rx = spawn_pro_turn_with_options(
+        ProTurnInput {
+            plan,
+            system,
+            initial_messages: messages,
+            upstream: state.upstream.clone(),
+            tool_executor: state.tool_executor.clone(),
+            cancel: cancel.clone(),
+        },
+        ProTurnOptions {
+            client_tools,
+            client_tool_choice,
+            ..ProTurnOptions::default()
+        },
+    );
 
     let completion_id = format!("chatcmpl-pro-{}", Uuid::new_v4().simple());
     let created = SystemTime::now()
@@ -201,13 +263,19 @@ pub async fn chat_completions(
     if !is_stream {
         let mut reasoning = String::new();
         let mut content = String::new();
+        let mut tool_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
         let mut final_usage = ProUsage::default();
         let mut stop_reason = StopReason::EndTurn;
 
         while let Some(ev) = rx.recv().await {
             match ev {
-                ProStreamEvent::SummaryDelta(d) => reasoning.push_str(&d),
+                ProStreamEvent::SummaryDelta(d) | ProStreamEvent::SynthesisReasoningDelta(d) => {
+                    reasoning.push_str(&d)
+                }
                 ProStreamEvent::AnswerDelta(d) => content.push_str(&d),
+                ProStreamEvent::ToolCallDelta(delta) => {
+                    tool_calls.entry(delta.index).or_default().push(&delta)
+                }
                 ProStreamEvent::Usage(u) => final_usage = u,
                 ProStreamEvent::Done {
                     stop_reason: sr,
@@ -229,6 +297,23 @@ pub async fn chat_completions(
         });
         if !reasoning.is_empty() {
             msg_obj["reasoning_content"] = Value::String(reasoning);
+        }
+        let tool_calls: Vec<_> = tool_calls
+            .into_values()
+            .filter_map(ToolCallBuilder::finish)
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments_json }
+                })
+            })
+            .collect();
+        if !tool_calls.is_empty() {
+            if content.is_empty() {
+                msg_obj["content"] = Value::Null;
+            }
+            msg_obj["tool_calls"] = Value::Array(tool_calls);
         }
 
         return Json(json!({
@@ -290,7 +375,10 @@ pub async fn chat_completions(
                             (rx, guard, true, false, id, model, created, include_usage),
                         ));
                     }
-                    Ok(Some(ProStreamEvent::SummaryDelta(delta))) => {
+                    Ok(Some(
+                        ProStreamEvent::SummaryDelta(delta)
+                        | ProStreamEvent::SynthesisReasoningDelta(delta),
+                    )) => {
                         let chunk = json!({
                             "id": id,
                             "object": "chat.completion.chunk",
@@ -317,6 +405,35 @@ pub async fn chat_completions(
                             "choices": [{
                                 "index": 0,
                                 "delta": { "content": delta },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        let frame = format!("data: {chunk}\n\n");
+                        return Some((
+                            Ok(Bytes::from(frame)),
+                            (rx, guard, true, false, id, model, created, include_usage),
+                        ));
+                    }
+                    Ok(Some(ProStreamEvent::ToolCallDelta(delta))) => {
+                        let mut tool_delta = json!({
+                            "index": delta.index,
+                            "function": { "arguments": delta.arguments }
+                        });
+                        if let Some(id) = delta.id {
+                            tool_delta["id"] = json!(id);
+                            tool_delta["type"] = json!("function");
+                        }
+                        if let Some(name) = delta.name {
+                            tool_delta["function"]["name"] = json!(name);
+                        }
+                        let chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "tool_calls": [tool_delta] },
                                 "finish_reason": Value::Null
                             }]
                         });

@@ -251,8 +251,9 @@ async fn run_embedded() -> Result<(), String> {
 
     while let Some(event) = rx.recv().await {
         match event {
-            ProStreamEvent::SummaryDelta(s) => eprint!("{s}"),
+            ProStreamEvent::SummaryDelta(s) | ProStreamEvent::SynthesisReasoningDelta(s) => eprint!("{s}"),
             ProStreamEvent::AnswerDelta(a) => print!("{a}"),
+            ProStreamEvent::ToolCallDelta(_) => {}
             ProStreamEvent::Done { .. } => break,
             ProStreamEvent::Error(e) => return Err(e),
             ProStreamEvent::Usage(_) => {}
@@ -261,6 +262,12 @@ async fn run_embedded() -> Result<(), String> {
     Ok(())
 }
 ```
+
+Use `spawn_pro_turn_with_options` with `ProTurnOptions::client_tools` and `client_tool_choice` to expose client functions to final synthesis. Accumulate `ToolCallDelta` fragments by `index` and execute completed calls after `Done` reports `StopReason::ToolCalls`. For the next turn, include the assistant call and tool result in `initial_messages` with the original call ID in `ToolCall.id` and `ToolResult.tool_call_id`.
+
+The standalone endpoints accept client functions through `tools` and `tool_choice`. OpenAI streams `delta.tool_calls`. Anthropic streams `tool_use` blocks with `input_json_delta` events. For a tool-only turn, the response carries the calls and a `tool_calls` or `tool_use` finish reason. Exploration retains its separate coordinator tools and configured `ToolExecutor`. On Anthropic upstreams, forced tool choice uses synthesis with extended thinking disabled.
+
+In-process inference adapters implement `UpstreamClient` and use `ServerConfig::resolve_local_turn_plan` with their available model IDs. Override `stream_synthesis` to apply generation settings specific to the final stage and to support forced tool choice. Dropping the event receiver or cancelling the turn token cancels the running turn.
 
 ---
 

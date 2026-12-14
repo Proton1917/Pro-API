@@ -20,7 +20,7 @@ pub use coordinator::{
     CommunicationMode, CoordinatorAction, CoordinatorConfig, CoordinatorRouteSpec, ProCoordinator,
     ProRequestControls, RouteOverrideSpec, ToolResolution,
 };
-pub use engine::{ProTurnInput, spawn_pro_turn};
+pub use engine::{ProTurnInput, ProTurnOptions, spawn_pro_turn, spawn_pro_turn_with_options};
 pub use graph::{ClaimGraph, ClaimNode, ClaimStatus, EvidenceItem, EvidenceTier};
 pub use policy::{DynamicSpawnRequest, ReasoningPolicy, ReasoningPolicyKind};
 pub use scanner::{InlineTagScanner, MessageKind, RouteId};
@@ -30,7 +30,10 @@ pub use tools::{
     claim_graph_builtin_tools,
 };
 pub use types::{
-    ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, PromptLocale, Role,
-    StopReason, UpstreamProtocol,
+    ClientToolChoice, ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage,
+    PromptLocale, Role, StopReason, ToolCallDelta, UpstreamProtocol,
 };
-pub use upstream::{HttpUpstreamClient, ModelCallParams, StepCompletion, UpstreamClient};
+pub use upstream::{
+    HttpUpstreamClient, ModelCallParams, StepCompletion, ToolCallItem, UpstreamClient,
+    UpstreamDelta,
+};

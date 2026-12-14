@@ -106,6 +106,88 @@ fn parses_model_dsl_and_modulates_per_route_depth_models_and_tools() {
 }
 
 #[test]
+fn local_pro_plan_uses_loaded_model_and_preserves_control_precedence() {
+    let model = "qwen4-35b-a3b".to_owned();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-pro-parallelism", HeaderValue::from_static("4"));
+    headers.insert("x-pro-max-steps", HeaderValue::from_static("3"));
+    let controls = ProRequestControls {
+        parallelism: Some(2),
+        summary_model: Some(model.clone()),
+        ..ProRequestControls::default()
+    };
+
+    let plan = ServerConfig::default()
+        .resolve_local_turn_plan(
+            "qwen4-35b-a3b:pro(n=6,steps=5)",
+            std::slice::from_ref(&model),
+            Some(&headers),
+            Some(controls),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("local plan resolves without upstream credentials");
+
+    assert_eq!(plan.routes.len(), 2);
+    assert!(plan.routes.iter().all(|route| route.max_steps == 3));
+    assert!(
+        plan.routes
+            .iter()
+            .all(|route| route.endpoint.wire_model == model)
+    );
+    assert_eq!(plan.summary_endpoint.wire_model, model);
+    assert_eq!(plan.synthesis_endpoint.wire_model, model);
+}
+
+#[test]
+fn local_pro_plan_requires_a_local_model_and_endpoint() {
+    let models = ["qwen4-35b-a3b".to_owned()];
+    let config = ServerConfig::default();
+    let external_model = ProRequestControls {
+        synthesis_model: Some("openai:gpt-5.4".to_owned()),
+        ..ProRequestControls::default()
+    };
+    let rejected_model = config.resolve_local_turn_plan(
+        "qwen4-35b-a3b",
+        &models,
+        None,
+        Some(external_model),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        rejected_model
+            .unwrap_err()
+            .contains("unavailable for local Pro")
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-upstream-base-url",
+        HeaderValue::from_static("https://api.openai.com/v1"),
+    );
+    let rejected_endpoint = config.resolve_local_turn_plan(
+        "qwen4-35b-a3b",
+        &models,
+        Some(&headers),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        rejected_endpoint
+            .unwrap_err()
+            .contains("upstream endpoint overrides")
+    );
+}
+
+#[test]
 fn coordinator_supports_six_routes_with_independent_step_depths() {
     let specs: Vec<CoordinatorRouteSpec> = (0..6)
         .map(|i| CoordinatorRouteSpec {

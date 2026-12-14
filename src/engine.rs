@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,12 @@ use crate::tools::{
     coordinator_builtin_tools_with_naming, summarize_tool_args,
 };
 use crate::types::{
-    ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role, StopReason,
+    ClientToolChoice, ContentBlock, ProMessage, ProStreamEvent, ProToolDefinition, ProUsage, Role,
+    StopReason, ToolCallDelta,
 };
-use crate::upstream::{ModelCallParams, ToolCallItem, UpstreamClient, UpstreamDelta};
+use crate::upstream::{
+    ModelCallParams, ToolCallBuilder, ToolCallItem, UpstreamClient, UpstreamDelta,
+};
 
 const REASONING_BATCH_MS: u64 = 120;
 const REASONING_BATCH_CHARS: usize = 4_096;
@@ -35,6 +38,13 @@ pub struct ProTurnInput {
     pub upstream: Arc<dyn UpstreamClient>,
     pub tool_executor: SharedToolExecutor,
     pub cancel: CancellationToken,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProTurnOptions {
+    pub client_tools: Vec<ProToolDefinition>,
+    pub client_tool_choice: ClientToolChoice,
+    pub stream_synthesis_reasoning: bool,
 }
 
 fn extract_trailing_user_question(messages: &[ProMessage]) -> String {
@@ -61,6 +71,7 @@ enum RuntimeEvent {
 }
 
 struct TurnSharedState {
+    options: ProTurnOptions,
     coordinator: Mutex<ProCoordinator>,
     step_cancels: Mutex<HashMap<(RouteId, u32), CancellationToken>>,
     summary_cancels: Mutex<HashMap<u32, CancellationToken>>,
@@ -128,9 +139,24 @@ impl TurnSharedState {
 }
 
 pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamEvent> {
+    spawn_pro_turn_with_options(input, ProTurnOptions::default())
+}
+
+pub fn spawn_pro_turn_with_options(
+    mut input: ProTurnInput,
+    mut options: ProTurnOptions,
+) -> mpsc::UnboundedReceiver<ProStreamEvent> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    input.cancel = input.cancel.child_token();
 
     tokio::spawn(async move {
+        if let Err(err) = options.client_tool_choice.validate(&options.client_tools) {
+            let _ = event_tx.send(ProStreamEvent::Error(err));
+            return;
+        }
+        if options.client_tool_choice == ClientToolChoice::None {
+            options.client_tools.clear();
+        }
         let route_count = input.plan.routes.len().max(1);
         let user_question = extract_trailing_user_question(&input.initial_messages);
         let coord_routes: Vec<CoordinatorRouteSpec> = input
@@ -153,6 +179,7 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
             vec![input.initial_messages.clone(); route_count];
 
         let shared = Arc::new(TurnSharedState {
+            options,
             coordinator: Mutex::new(ProCoordinator::new(coord_cfg)),
             step_cancels: Mutex::new(HashMap::new()),
             summary_cancels: Mutex::new(HashMap::new()),
@@ -190,6 +217,11 @@ pub fn spawn_pro_turn(input: ProTurnInput) -> mpsc::UnboundedReceiver<ProStreamE
             }
 
             tokio::select! {
+                _ = event_tx.closed() => {
+                    input.cancel.cancel();
+                    shared.abort_all_children().await;
+                    break;
+                }
                 _ = input.cancel.cancelled() => {
                     shared.abort_all_children().await;
                     break;
@@ -588,7 +620,8 @@ async fn run_route_step(
 
         let upstream_c = Arc::clone(&upstream);
         let step_cancel_c = step_cancel.clone();
-        let mut call_handle = tokio::spawn(async move {
+        let mut calls = JoinSet::new();
+        calls.spawn(async move {
             upstream_c
                 .stream_step(call_params, delta_tx, step_cancel_c)
                 .await
@@ -604,7 +637,7 @@ async fn run_route_step(
 
         let step_res = loop {
             tokio::select! {
-                res = &mut call_handle => {
+                Some(res) = calls.join_next() => {
                     while let Ok(d) = delta_rx.try_recv() {
                         match d {
                             UpstreamDelta::Reasoning(r) => {
@@ -623,6 +656,9 @@ async fn run_route_step(
                             }
                             UpstreamDelta::Usage(u) => {
                                 live_usage = u;
+                            }
+                            UpstreamDelta::ToolCallDelta(delta) => {
+                                turn_streamed_chars += delta.arguments.chars().count();
                             }
                         }
                     }
@@ -646,6 +682,9 @@ async fn run_route_step(
                         }
                         UpstreamDelta::Usage(u) => {
                             live_usage = u;
+                        }
+                        UpstreamDelta::ToolCallDelta(delta) => {
+                            turn_streamed_chars += delta.arguments.chars().count();
                         }
                     }
                     if reasoning_buf.len() >= REASONING_BATCH_CHARS {
@@ -1310,6 +1349,7 @@ async fn run_synthesis_step(
     event_tx: mpsc::UnboundedSender<ProStreamEvent>,
     runtime_tx: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
+    let _cancel_on_exit = syn_cancel.clone().drop_guard();
     messages.push(ProMessage::user_text(synthesis_prompt));
 
     let syn_model = plan.synthesis_endpoint.wire_model.clone();
@@ -1318,40 +1358,68 @@ async fn run_synthesis_step(
         endpoint: plan.synthesis_endpoint,
         system: outer_system,
         messages,
-        tools: Vec::new(),
+        tools: shared.options.client_tools.clone(),
         temperature: plan.synthesis_temperature,
         max_tokens: plan.synthesis_max_tokens,
         reasoning_effort: plan.synthesis_reasoning_effort,
         anthropic_thinking_budget: plan.synthesis_thinking_budget,
     };
 
-    let syn_cancel_c = syn_cancel.clone();
-    let mut handle = tokio::spawn(async move {
+    let mut calls = JoinSet::new();
+    let tool_choice = shared.options.client_tool_choice.clone();
+    let call_cancel = syn_cancel.clone();
+    calls.spawn(async move {
         upstream
-            .stream_step(call_params, delta_tx, syn_cancel_c)
+            .stream_synthesis(call_params, tool_choice, delta_tx, call_cancel)
             .await
     });
 
-    let mut answer_started = false;
-    let res = loop {
+    let mut answer_streamed = false;
+    let mut answer_nonblank = false;
+    let mut streamed_calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
+    let mut forward = |delta| -> Result<(), String> {
+        let event = match delta {
+            UpstreamDelta::Text(text) => {
+                answer_streamed |= !text.is_empty();
+                answer_nonblank |= !text.trim().is_empty();
+                ProStreamEvent::AnswerDelta(text)
+            }
+            UpstreamDelta::ToolCallDelta(mut delta) if !shared.options.client_tools.is_empty() => {
+                let seen = streamed_calls.entry(delta.index).or_default();
+                if let (Some(old), Some(new)) = (&seen.id, &delta.id) {
+                    if old != new {
+                        return Err(format!(
+                            "Synthesis changed the streamed ID of tool call {}.",
+                            delta.index
+                        ));
+                    }
+                    delta.id = None;
+                }
+                seen.push(&delta);
+                ProStreamEvent::ToolCallDelta(delta)
+            }
+            UpstreamDelta::Reasoning(text) if shared.options.stream_synthesis_reasoning => {
+                ProStreamEvent::SynthesisReasoningDelta(text)
+            }
+            _ => return Ok(()),
+        };
+        let _ = event_tx.send(event);
+        Ok(())
+    };
+    let res = 'stream: loop {
         tokio::select! {
-            r = &mut handle => {
+            _ = syn_cancel.cancelled() => return,
+            Some(r) = calls.join_next() => {
                 while let Ok(d) = delta_rx.try_recv() {
-                    if let UpstreamDelta::Text(t) = d {
-                        if !t.trim().is_empty() {
-                            answer_started = true;
-                        }
-                        let _ = event_tx.send(ProStreamEvent::AnswerDelta(t));
+                    if let Err(err) = forward(d) {
+                        break 'stream Err(err);
                     }
                 }
-                break r;
+                break r.map_err(|err| format!("Synthesis join error: {err}")).and_then(|result| result);
             }
             Some(d) = delta_rx.recv() => {
-                if let UpstreamDelta::Text(t) = d {
-                    if !t.trim().is_empty() {
-                        answer_started = true;
-                    }
-                    let _ = event_tx.send(ProStreamEvent::AnswerDelta(t));
+                if let Err(err) = forward(d) {
+                    break Err(err);
                 }
             }
         }
@@ -1362,31 +1430,121 @@ async fn run_synthesis_step(
         return;
     }
 
-    match res {
-        Ok(Ok(comp)) => {
+    let result = match res {
+        Ok(comp) => {
             shared
                 .add_usage(&syn_model, comp.usage, &event_tx, &runtime_tx)
                 .await;
-            *shared.synthesis_stop_reason.lock().await = comp.stop_reason;
-            if !answer_started && comp.final_text.trim().is_empty() {
-                *shared.fatal_error.lock().await =
-                    Some("Synthesis model returned an empty final response.".to_owned());
-                *shared.turn_completed.lock().await = true;
-                shared.wake.notify_waiters();
-                return;
+            if !answer_streamed && !comp.final_text.is_empty() {
+                let _ = event_tx.send(ProStreamEvent::AnswerDelta(comp.final_text.clone()));
             }
+            validate_synthesis_tools(&shared.options, &comp.tool_calls, comp.stop_reason)
+                .and_then(|()| {
+                    if !answer_nonblank
+                        && comp.final_text.trim().is_empty()
+                        && comp.tool_calls.is_empty()
+                        && comp.stop_reason != StopReason::MaxTokens
+                    {
+                        return Err("Synthesis model returned an empty final response.".to_owned());
+                    }
+                    finish_tool_deltas(
+                        streamed_calls,
+                        &comp.tool_calls,
+                        comp.stop_reason,
+                        &event_tx,
+                    )
+                })
+                .map(|()| match (comp.stop_reason, comp.tool_calls.is_empty()) {
+                    (StopReason::EndTurn, false) => StopReason::ToolCalls,
+                    (reason, _) => reason,
+                })
+        }
+        Err(err) => Err(err),
+    };
+
+    match result {
+        Ok(stop_reason) => {
+            *shared.synthesis_stop_reason.lock().await = stop_reason;
             let done_action = shared.coordinator.lock().await.complete_synthesis();
             let _ = runtime_tx.send(RuntimeEvent::Actions(vec![done_action]));
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             *shared.fatal_error.lock().await = Some(err);
             *shared.turn_completed.lock().await = true;
             shared.wake.notify_waiters();
         }
-        Err(join_err) => {
-            *shared.fatal_error.lock().await = Some(format!("Synthesis join error: {join_err}"));
-            *shared.turn_completed.lock().await = true;
-            shared.wake.notify_waiters();
+    }
+}
+
+fn validate_synthesis_tools(
+    options: &ProTurnOptions,
+    calls: &[ToolCallItem],
+    stop_reason: StopReason,
+) -> Result<(), String> {
+    for call in calls {
+        if !options
+            .client_tools
+            .iter()
+            .any(|tool| tool.name == call.name)
+        {
+            return Err(format!(
+                "Synthesis called undeclared client function '{}'.",
+                call.name
+            ));
+        }
+        if let ClientToolChoice::Function(name) = &options.client_tool_choice
+            && name != &call.name
+        {
+            return Err(format!(
+                "Synthesis called '{}' instead of the selected function '{name}'.",
+                call.name
+            ));
         }
     }
+    let choice_requires_call = matches!(
+        options.client_tool_choice,
+        ClientToolChoice::Required | ClientToolChoice::Function(_)
+    );
+    if calls.is_empty()
+        && (stop_reason == StopReason::ToolCalls
+            || (choice_requires_call && stop_reason != StopReason::MaxTokens))
+    {
+        return Err("Synthesis ended without returning the required function call.".to_owned());
+    }
+    Ok(())
+}
+
+fn finish_tool_deltas(
+    mut streamed: BTreeMap<usize, ToolCallBuilder>,
+    completed: &[ToolCallItem],
+    stop_reason: StopReason,
+    event_tx: &mpsc::UnboundedSender<ProStreamEvent>,
+) -> Result<(), String> {
+    for (index, call) in completed.iter().enumerate() {
+        let seen = streamed.remove(&index).unwrap_or_default();
+        let name = call.name.strip_prefix(&seen.name);
+        let arguments = call.arguments_json.strip_prefix(&seen.arguments);
+        let (Some(name), Some(arguments)) = (name, arguments) else {
+            return Err(format!(
+                "Synthesis changed the streamed content of tool call {index}."
+            ));
+        };
+        if seen.id.as_ref().is_some_and(|id| id != &call.id) {
+            return Err(format!(
+                "Synthesis changed the streamed ID of tool call {index}."
+            ));
+        }
+        if seen.id.is_none() || !name.is_empty() || !arguments.is_empty() {
+            let _ = event_tx.send(ProStreamEvent::ToolCallDelta(ToolCallDelta {
+                index,
+                id: seen.id.is_none().then(|| call.id.clone()),
+                name: (!name.is_empty()).then(|| name.to_owned()),
+                arguments: arguments.to_owned(),
+            }));
+        }
+    }
+    if !streamed.is_empty() && stop_reason != StopReason::MaxTokens {
+        return Err("Synthesis ended before completing its streamed tool calls.".to_owned());
+    }
+    Ok(())
 }

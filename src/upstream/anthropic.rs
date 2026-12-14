@@ -6,9 +6,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedEndpoint;
-use crate::types::{ContentBlock, ProMessage, ProUsage, Role, StopReason};
+use crate::types::{
+    ClientToolChoice, ContentBlock, ProMessage, ProUsage, Role, StopReason, ToolCallDelta,
+};
 use crate::upstream::{
-    ModelCallParams, SseParser, StepCompletion, ToolCallItem, UpstreamDelta,
+    ModelCallParams, SseParser, StepCompletion, ToolCallBuilder, UpstreamDelta,
     build_assistant_history_message,
 };
 
@@ -169,9 +171,8 @@ enum AnthropicBlockAcc {
     },
     Text,
     ToolUse {
-        id: String,
-        name: String,
-        partial_json: String,
+        index: usize,
+        call: ToolCallBuilder,
     },
 }
 
@@ -181,11 +182,25 @@ pub async fn stream_anthropic_step(
     delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
     cancel: CancellationToken,
 ) -> Result<StepCompletion, String> {
+    stream_anthropic_step_with_choice(http, params, ClientToolChoice::Auto, delta_tx, cancel).await
+}
+
+pub(super) async fn stream_anthropic_step_with_choice(
+    http: &reqwest::Client,
+    params: ModelCallParams,
+    tool_choice: ClientToolChoice,
+    delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
+    cancel: CancellationToken,
+) -> Result<StepCompletion, String> {
     let url = anthropic_messages_url(&params.endpoint.base_url);
     let (system, messages) =
         serialize_anthropic_messages(params.system.as_deref(), &params.messages);
 
-    let thinking_budget = params.anthropic_thinking_budget.filter(|&b| b >= 1024);
+    // Anthropic 的 extended thinking 只接受 auto 和 none。
+    let supports_thinking = matches!(tool_choice, ClientToolChoice::Auto | ClientToolChoice::None);
+    let thinking_budget = params
+        .anthropic_thinking_budget
+        .filter(|&b| b >= 1024 && supports_thinking);
     let default_max = thinking_budget.map_or(8192, |b| b.saturating_add(8192));
     let max_tokens = match (params.max_tokens, thinking_budget) {
         (Some(m), Some(b)) if m <= b => b.saturating_add(4096),
@@ -226,6 +241,15 @@ pub async fn stream_anthropic_step(
             })
             .collect();
         body["tools"] = Value::Array(tools_json);
+        let choice = match tool_choice {
+            ClientToolChoice::Auto => None,
+            ClientToolChoice::None => Some(json!({"type": "none"})),
+            ClientToolChoice::Required => Some(json!({"type": "any"})),
+            ClientToolChoice::Function(name) => Some(json!({"type": "tool", "name": name})),
+        };
+        if let Some(choice) = choice {
+            body["tool_choice"] = choice;
+        }
     }
 
     let req_fut = http
@@ -301,26 +325,14 @@ pub async fn stream_anthropic_step(
                     signature_acc = Some(signature);
                 }
             }
-            AnthropicBlockAcc::ToolUse {
-                id,
-                name,
-                partial_json,
-            } if !name.is_empty() => {
-                tool_calls.push(ToolCallItem {
-                    id,
-                    name,
-                    arguments_json: if partial_json.trim().is_empty() {
-                        "{}".to_owned()
-                    } else {
-                        partial_json
-                    },
-                });
+            AnthropicBlockAcc::ToolUse { call, .. } => {
+                tool_calls.extend(call.finish());
             }
             _ => {}
         }
     }
 
-    if !tool_calls.is_empty() {
+    if !tool_calls.is_empty() && stop_reason == StopReason::EndTurn {
         stop_reason = StopReason::ToolCalls;
     }
 
@@ -417,29 +429,32 @@ fn process_anthropic_sse_json(
                         blocks.insert(idx, AnthropicBlockAcc::Text);
                     }
                     Some("tool_use") => {
-                        let id = cb
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let name = cb
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let initial_json = cb
-                            .get("input")
-                            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        blocks.insert(
-                            idx,
-                            AnthropicBlockAcc::ToolUse {
-                                id,
-                                name,
-                                partial_json: initial_json,
-                            },
-                        );
+                        let index = blocks
+                            .values()
+                            .filter(|block| matches!(block, AnthropicBlockAcc::ToolUse { .. }))
+                            .count();
+                        let delta = ToolCallDelta {
+                            index,
+                            id: cb
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned),
+                            name: cb
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned),
+                            arguments: cb
+                                .get("input")
+                                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                                .map(Value::to_string)
+                                .unwrap_or_default(),
+                        };
+                        let mut call = ToolCallBuilder::default();
+                        call.push(&delta);
+                        blocks.insert(idx, AnthropicBlockAcc::ToolUse { index, call });
+                        let _ = delta_tx.send(UpstreamDelta::ToolCallDelta(delta));
                     }
                     _ => {
                         blocks.insert(idx, AnthropicBlockAcc::Other);
@@ -481,10 +496,17 @@ fn process_anthropic_sse_json(
                     }
                     Some("input_json_delta") => {
                         if let Some(pj) = delta.get("partial_json").and_then(Value::as_str)
-                            && let Some(AnthropicBlockAcc::ToolUse { partial_json, .. }) =
+                            && let Some(AnthropicBlockAcc::ToolUse { index, call }) =
                                 blocks.get_mut(&idx)
                         {
-                            partial_json.push_str(pj);
+                            let delta = ToolCallDelta {
+                                index: *index,
+                                id: None,
+                                name: None,
+                                arguments: pj.to_owned(),
+                            };
+                            call.push(&delta);
+                            let _ = delta_tx.send(UpstreamDelta::ToolCallDelta(delta));
                         }
                     }
                     _ => {}

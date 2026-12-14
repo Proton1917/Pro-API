@@ -6,9 +6,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedEndpoint;
-use crate::types::{ContentBlock, ProMessage, ProUsage, Role, StopReason};
+use crate::types::{
+    ClientToolChoice, ContentBlock, ProMessage, ProUsage, Role, StopReason, ToolCallDelta,
+};
 use crate::upstream::{
-    ModelCallParams, SseParser, StepCompletion, ToolCallItem, UpstreamDelta,
+    ModelCallParams, SseParser, StepCompletion, ToolCallBuilder, UpstreamDelta,
     build_assistant_history_message,
 };
 
@@ -131,6 +133,16 @@ pub async fn stream_openai_step(
     delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
     cancel: CancellationToken,
 ) -> Result<StepCompletion, String> {
+    stream_openai_step_with_choice(http, params, ClientToolChoice::Auto, delta_tx, cancel).await
+}
+
+pub(super) async fn stream_openai_step_with_choice(
+    http: &reqwest::Client,
+    params: ModelCallParams,
+    tool_choice: ClientToolChoice,
+    delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
+    cancel: CancellationToken,
+) -> Result<StepCompletion, String> {
     let url = chat_completions_url(&params.endpoint.base_url);
     let mut body = json!({
         "model": params.endpoint.wire_model,
@@ -155,6 +167,17 @@ pub async fn stream_openai_step(
             })
             .collect();
         body["tools"] = Value::Array(tools_json);
+        let choice = match tool_choice {
+            ClientToolChoice::Auto => None,
+            ClientToolChoice::None => Some(json!("none")),
+            ClientToolChoice::Required => Some(json!("required")),
+            ClientToolChoice::Function(name) => {
+                Some(json!({"type": "function", "function": {"name": name}}))
+            }
+        };
+        if let Some(choice) = choice {
+            body["tool_choice"] = choice;
+        }
     }
 
     if let Some(temp) = params.temperature {
@@ -192,7 +215,7 @@ pub async fn stream_openai_step(
     let mut parser = SseParser::default();
     let mut reasoning_acc = String::new();
     let mut text_acc = String::new();
-    let mut tool_builders: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut tool_builders = BTreeMap::new();
     let mut stop_reason = StopReason::EndTurn;
     let mut usage = ProUsage::default();
 
@@ -236,26 +259,12 @@ pub async fn stream_openai_step(
         )?;
     }
 
-    let tool_calls: Vec<ToolCallItem> = tool_builders
+    let tool_calls: Vec<_> = tool_builders
         .into_values()
-        .enumerate()
-        .filter(|(_, (_, name, _))| !name.is_empty())
-        .map(|(i, (id, name, args))| ToolCallItem {
-            id: if id.is_empty() {
-                format!("call_{i}")
-            } else {
-                id
-            },
-            name,
-            arguments_json: if args.trim().is_empty() {
-                "{}".to_owned()
-            } else {
-                args
-            },
-        })
+        .filter_map(ToolCallBuilder::finish)
         .collect();
 
-    if !tool_calls.is_empty() {
+    if !tool_calls.is_empty() && stop_reason == StopReason::EndTurn {
         stop_reason = StopReason::ToolCalls;
     }
 
@@ -275,7 +284,7 @@ fn process_openai_sse_json(
     raw_data: &str,
     reasoning_acc: &mut String,
     text_acc: &mut String,
-    tool_builders: &mut BTreeMap<u64, (String, String, String)>,
+    tool_builders: &mut BTreeMap<usize, ToolCallBuilder>,
     stop_reason: &mut StopReason,
     usage: &mut ProUsage,
     delta_tx: &mpsc::UnboundedSender<UpstreamDelta>,
@@ -350,30 +359,32 @@ fn process_openai_sse_json(
 
         if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, tc) in tcs.iter().enumerate() {
-                let idx = tc
+                let index = tc
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                let slot = tool_builders.entry(idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str)
-                    && !id.is_empty()
-                {
-                    slot.0 = id.to_owned();
-                }
-                if let Some(func) = tc.get("function").and_then(Value::as_object) {
-                    if let Some(name) = func.get("name").and_then(Value::as_str)
-                        && !name.is_empty()
-                    {
-                        if slot.1.is_empty() {
-                            slot.1 = name.to_owned();
-                        } else {
-                            slot.1.push_str(name);
-                        }
-                    }
-                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                        slot.2.push_str(args);
-                    }
-                }
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(pos);
+                let function = tc.get("function");
+                let delta = ToolCallDelta {
+                    index,
+                    id: tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                    name: function
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned),
+                    arguments: function
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                tool_builders.entry(index).or_default().push(&delta);
+                let _ = delta_tx.send(UpstreamDelta::ToolCallDelta(delta));
             }
         }
     }

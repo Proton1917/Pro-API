@@ -115,7 +115,47 @@ impl ProMessage {
 pub struct ProToolDefinition {
     pub name: String,
     pub description: Option<String>,
+    #[serde(default = "empty_tool_parameters")]
     pub parameters: Value,
+}
+
+fn empty_tool_parameters() -> Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ClientToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+impl ClientToolChoice {
+    pub fn validate(&self, tools: &[ProToolDefinition]) -> Result<(), String> {
+        match self {
+            Self::Required if tools.is_empty() => {
+                Err("Required tool choice needs at least one function definition.".to_owned())
+            }
+            Self::Function(name) if !tools.iter().any(|tool| &tool.name == name) => Err(format!(
+                "Tool choice refers to an undeclared function '{name}'."
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    /// 同一轮中函数调用的从零开始的序号。
+    pub index: usize,
+    /// 上游分配的调用 ID，后续参数增量可省略。
+    pub id: Option<String>,
+    /// 函数名称或名称增量。
+    pub name: Option<String>,
+    /// 按原顺序传输的 JSON 字符串片段。
+    pub arguments: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +213,9 @@ impl StopReason {
 #[derive(Clone, Debug)]
 pub enum ProStreamEvent {
     SummaryDelta(String),
+    SynthesisReasoningDelta(String),
     AnswerDelta(String),
+    ToolCallDelta(ToolCallDelta),
     Usage(ProUsage),
     Done {
         stop_reason: StopReason,

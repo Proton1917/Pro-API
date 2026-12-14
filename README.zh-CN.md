@@ -244,8 +244,9 @@ async fn run_embedded() -> Result<(), String> {
 
     while let Some(event) = rx.recv().await {
         match event {
-            ProStreamEvent::SummaryDelta(s) => eprint!("{s}"),
+            ProStreamEvent::SummaryDelta(s) | ProStreamEvent::SynthesisReasoningDelta(s) => eprint!("{s}"),
             ProStreamEvent::AnswerDelta(a) => print!("{a}"),
+            ProStreamEvent::ToolCallDelta(_) => {}
             ProStreamEvent::Done { .. } => break,
             ProStreamEvent::Error(e) => return Err(e),
             ProStreamEvent::Usage(_) => {}
@@ -254,6 +255,12 @@ async fn run_embedded() -> Result<(), String> {
     Ok(())
 }
 ```
+
+需要让最终汇总调用客户端函数时，使用 `spawn_pro_turn_with_options`，在 `ProTurnOptions` 中填写 `client_tools` 和 `client_tool_choice`。按 `index` 拼接 `ToolCallDelta` 的片段，收到 `StopReason::ToolCalls` 的 `Done` 事件后执行函数。下一轮把助手调用及工具结果放入 `initial_messages`，在 `ToolCall.id` 和 `ToolResult.tool_call_id` 中沿用原调用 ID。
+
+独立网关通过 `tools` 和 `tool_choice` 接收客户端函数。OpenAI 流通过 `delta.tool_calls` 返回调用，Anthropic 流通过 `tool_use` 内容块和 `input_json_delta` 事件返回调用。纯工具响应携带调用及对应的 `tool_calls` 或 `tool_use` 停止原因。探索阶段使用内部协作工具和已配置的 `ToolExecutor`。上游为 Anthropic 时，强制工具选择会关闭汇总阶段的扩展思考。
+
+在进程内接入推理时，实现 `UpstreamClient`，并将运行时提供的模型 ID 传给 `ServerConfig::resolve_local_turn_plan`。通过 `stream_synthesis` 应用最终汇总专用的生成参数及强制工具选择。释放事件接收端或取消请求令牌都会取消当前请求。
 
 ---
 

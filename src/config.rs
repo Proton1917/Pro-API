@@ -782,6 +782,85 @@ impl ServerConfig {
         req_reasoning_effort: Option<String>,
         req_thinking_budget: Option<u32>,
     ) -> Result<ResolvedTurnPlan, String> {
+        self.resolve_turn_plan_with_endpoint(
+            raw_requested_model,
+            headers,
+            body_controls,
+            req_temperature,
+            req_max_tokens,
+            req_reasoning_effort,
+            req_thinking_budget,
+            |model, caller_url, operator_url, api_key, protocol| {
+                self.resolve_endpoint_inner(
+                    model,
+                    caller_api_key,
+                    caller_url,
+                    operator_url,
+                    api_key,
+                    protocol,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_local_turn_plan(
+        &self,
+        raw_requested_model: &str,
+        available_models: &[String],
+        headers: Option<&HeaderMap>,
+        body_controls: Option<ProRequestControls>,
+        req_temperature: Option<f64>,
+        req_max_tokens: Option<u32>,
+        req_reasoning_effort: Option<String>,
+        req_thinking_budget: Option<u32>,
+    ) -> Result<ResolvedTurnPlan, String> {
+        self.resolve_turn_plan_with_endpoint(
+            raw_requested_model,
+            headers,
+            body_controls,
+            req_temperature,
+            req_max_tokens,
+            req_reasoning_effort,
+            req_thinking_budget,
+            |model, caller_url, operator_url, api_key, protocol| {
+                if caller_url.is_some() || operator_url.is_some() || api_key.is_some() || protocol.is_some() {
+                    return Err("Embedded Pro uses local models and accepts no upstream endpoint overrides.".to_owned());
+                }
+                let model = model.strip_suffix(":pro").unwrap_or(model).trim();
+                let model = model.strip_prefix("openai:").unwrap_or(model);
+                if !available_models.iter().any(|available| available == model) {
+                    return Err(format!("Model '{model}' is unavailable for local Pro inference."));
+                }
+                Ok(ResolvedEndpoint {
+                    protocol: UpstreamProtocol::OpenAi,
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    wire_model: model.to_owned(),
+                    untrusted_custom_url: false,
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_turn_plan_with_endpoint(
+        &self,
+        raw_requested_model: &str,
+        headers: Option<&HeaderMap>,
+        body_controls: Option<ProRequestControls>,
+        req_temperature: Option<f64>,
+        req_max_tokens: Option<u32>,
+        req_reasoning_effort: Option<String>,
+        req_thinking_budget: Option<u32>,
+        resolve_endpoint: impl Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Option<UpstreamProtocol>,
+        ) -> Result<ResolvedEndpoint, String>,
+    ) -> Result<ResolvedTurnPlan, String> {
         let (dsl_model, dsl_controls) = parse_model_dsl(raw_requested_model);
         let controls = merge_request_controls(dsl_controls, headers, body_controls);
 
@@ -864,9 +943,8 @@ impl ServerConfig {
                 .or_else(|| model_pool.map(|pool| pool[i % pool.len()].as_str()))
                 .unwrap_or(primary_model_str);
 
-            let endpoint = self.resolve_endpoint_inner(
+            let endpoint = resolve_endpoint(
                 chosen_model,
-                caller_api_key,
                 route_spec
                     .and_then(|r| r.base_url.as_deref())
                     .or(header_upstream_url),
@@ -928,9 +1006,8 @@ impl ServerConfig {
             .synthesis_model
             .as_deref()
             .unwrap_or(primary_model_str);
-        let synthesis_endpoint = self.resolve_endpoint_inner(
+        let synthesis_endpoint = resolve_endpoint(
             synthesis_model_str,
-            caller_api_key,
             header_upstream_url,
             None,
             header_upstream_api_key,
@@ -948,9 +1025,8 @@ impl ServerConfig {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            self.resolve_endpoint_inner(
+            resolve_endpoint(
                 sum_model,
-                caller_api_key,
                 if operator_summary_url.is_some() {
                     None
                 } else {
